@@ -1617,13 +1617,18 @@ impl Branches {
             (deletions, programs.map(|p| p.join().expect("holders")))
         });
         let mut deletions = deletions?;
-        for (d, found) in deletions.iter_mut().zip(programs.unwrap_or_default()) {
-            d.programs = found;
-        }
         let commits = worktree_commits(&deletions, branches);
         let approved = approval.filter(|w| {
             w.action == *action && w.commits == commits && same_losses(&w.deletions, &deletions)
         });
+        if approved.is_none() {
+            // An approval out of date asks again, naming them as the first question did.
+            let paths: Vec<PathBuf> = worktrees.iter().map(|w| w.path.clone()).collect();
+            let programs = programs.unwrap_or_else(|| holders::find(&paths));
+            for (d, found) in deletions.iter_mut().zip(programs) {
+                d.programs = found;
+            }
+        }
         let Some(approved) = approved else {
             return Ok(Some(Warning {
                 action: action.clone(),

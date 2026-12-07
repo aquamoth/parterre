@@ -12,7 +12,8 @@ fn exe() -> PathBuf {
 fn the_emptier_empties_the_trash_and_ends() {
     let dir = tempfile::tempdir().unwrap();
     let common = dir.path().join(".git");
-    let left = common.join("parterre-trash/gone-1-2/deep/er");
+    // Renamed as one git has let go of, as the emptier does before deleting it.
+    let left = common.join("parterre-trash/gone-1-2.gone/deep/er");
     std::fs::create_dir_all(&left).unwrap();
     std::fs::write(left.join("file"), "x").unwrap();
     let status = Command::new(exe())

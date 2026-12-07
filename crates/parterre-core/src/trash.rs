@@ -19,6 +19,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// The folder in the common git dir that moved worktrees wait in.
 const FOLDER: &str = "parterre-trash";
 
+/// What a folder in it git has let go of is renamed to end with, as it is deleted.
+const GONE: &str = ".gone";
+
 /// Beside it, locked by whoever is emptying it: one at a time.
 const LOCK: &str = "parterre-trash.lock";
 
@@ -41,27 +44,31 @@ pub(crate) fn admin_of(folder: &Path) -> Option<PathBuf> {
     Some(folder.join(gitdir))
 }
 
-/// Whether git may still have the worktree whose folder is `moved`, which may yet go back.
-/// Only a `.git` file or an administrative folder known to be gone says it hasn't: one that
-/// can't be read keeps it.
-fn still_had(moved: &Path, common_dir: &Path) -> bool {
-    let text = match std::fs::read_to_string(moved.join(".git")) {
-        Ok(text) => text,
-        Err(e) => return e.kind() != io::ErrorKind::NotFound && moved.join(".git").is_file(),
+/// Whether git has let go of the worktree moved to `moved`: its `.git` file names an
+/// administrative folder known to be gone. Anything else, no `.git`, one that is no worktree's
+/// or can't be read, keeps it: it may yet go back.
+fn let_go(moved: &Path, common_dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(moved.join(".git")) else {
+        return false;
     };
     let id = text
         .lines()
         .next()
         .and_then(|line| line.strip_prefix("gitdir:"))
         .and_then(|gitdir| Some(Path::new(gitdir.trim()).file_name()?.to_owned()));
-    let Some(id) = id else {
-        return false;
-    };
-    common_dir
-        .join("worktrees")
-        .join(id)
-        .try_exists()
-        .unwrap_or(true)
+    id.is_some_and(|id| {
+        matches!(
+            common_dir.join("worktrees").join(id).try_exists(),
+            Ok(false)
+        )
+    })
+}
+
+/// The trash, unless it is a link, whose target isn't the repository's to empty.
+fn own_folder(common_dir: &Path) -> Option<PathBuf> {
+    let trash = folder(common_dir);
+    let meta = std::fs::symlink_metadata(&trash).ok()?;
+    (meta.is_dir() && !meta.file_type().is_symlink()).then_some(trash)
 }
 
 /// Moves `path` into the trash of `common_dir`, under a name of its own: where it went.
@@ -70,6 +77,9 @@ fn still_had(moved: &Path, common_dir: &Path) -> bool {
 pub(crate) fn move_aside(path: &Path, common_dir: &Path) -> io::Result<PathBuf> {
     let trash = folder(common_dir);
     std::fs::create_dir_all(&trash)?;
+    if own_folder(common_dir).is_none() {
+        return Err(io::Error::other("the trash is a link"));
+    }
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -82,6 +92,9 @@ pub(crate) fn move_aside(path: &Path, common_dir: &Path) -> io::Result<PathBuf> 
         // The trash was emptied, and deleted, just then.
         Err(e) if e.kind() == io::ErrorKind::NotFound && path.exists() => {
             std::fs::create_dir_all(&trash)?;
+            if own_folder(common_dir).is_none() {
+                return Err(io::Error::other("the trash is a link"));
+            }
             std::fs::rename(path, &to)?;
         }
         other => other?,
@@ -226,10 +239,12 @@ fn claim(common_dir: &Path) -> Option<File> {
     Some(lock)
 }
 
-/// What in `common_dir`'s trash git has let go of. Windows: by the `\\?\` form of its
-/// paths, the only one that names a file called `NUL` or `CON` and not the device (#449).
+/// What in `common_dir`'s trash git has let go of, each renamed `….gone` first, so that what
+/// a quit or a crash leaves halfway, its `.git` gone with the rest, still goes. Windows: by the
+/// `\\?\` form of its paths, the only one that names a file called `NUL` or `CON` and not the
+/// device (#449).
 fn deletable(common_dir: &Path) -> Vec<PathBuf> {
-    let Ok(trash) = std::fs::canonicalize(folder(common_dir)) else {
+    let Some(trash) = own_folder(common_dir).and_then(|t| std::fs::canonicalize(t).ok()) else {
         return Vec::new();
     };
     let Ok(entries) = std::fs::read_dir(&trash) else {
@@ -237,8 +252,19 @@ fn deletable(common_dir: &Path) -> Vec<PathBuf> {
     };
     entries
         .flatten()
-        .map(|e| e.path())
-        .filter(|path| !still_had(path, common_dir))
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(GONE) {
+                return Some(path);
+            }
+            if !let_go(&path, common_dir) {
+                return None;
+            }
+            let gone = trash.join(format!("{name}{GONE}"));
+            std::fs::rename(&path, &gone).ok()?;
+            Some(gone)
+        })
         .collect()
 }
 
@@ -414,6 +440,8 @@ mod tests {
         let wt = dir.path().join("wt");
         std::fs::create_dir_all(wt.join("a/b")).unwrap();
         std::fs::write(wt.join("a/b/c"), "x").unwrap();
+        // A worktree git has let go of: its administrative folder is gone.
+        std::fs::write(wt.join(".git"), "gitdir: ../.git/worktrees/wt\n").unwrap();
         let moved = move_aside(&wt, &common).unwrap();
         assert!(!wt.exists() && moved.join("a/b/c").exists());
         assert!(moved.starts_with(folder(&common)));
@@ -428,7 +456,7 @@ mod tests {
     fn a_tree_too_deep_to_name_is_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let common = dir.path().join(".git");
-        let entry = folder(&common).join("deep");
+        let entry = folder(&common).join("deep.gone");
         let name = "d".repeat(200);
         let half: PathBuf = std::iter::repeat_n(name.as_str(), 12).collect();
         // Each half is made where its whole path is short enough, then moved below the other.
@@ -455,13 +483,46 @@ mod tests {
         std::fs::write(wt.join(".git"), "gitdir: ../.git/worktrees/wt\n").unwrap();
         assert_eq!(admin_of(&wt), Some(wt.join("../.git/worktrees/wt")));
         let moved = move_aside(&wt, &common).unwrap();
-        let other = folder(&common).join("not a worktree");
-        std::fs::create_dir(&other).unwrap();
-        assert_eq!(deletable(&common).len(), 1);
+        // Neither is known to be let go of: no `.git`, one that is a folder, one that names no
+        // administrative folder.
+        let trash = folder(&common);
+        std::fs::create_dir_all(trash.join("no .git")).unwrap();
+        std::fs::create_dir_all(trash.join("a repository/.git")).unwrap();
+        std::fs::create_dir(trash.join("malformed")).unwrap();
+        std::fs::write(trash.join("malformed/.git"), "not a gitdir line").unwrap();
+        // One a quit left halfway, renamed as it was being deleted.
+        std::fs::create_dir_all(trash.join("half.gone/sub")).unwrap();
+        assert_eq!(deletable(&common).len(), 1, "only the half-deleted one");
         empty(&common, deletable(&common));
-        assert!(moved.exists() && !other.exists());
+        assert!(moved.exists() && !trash.join("half.gone").exists());
         std::fs::remove_dir(&admin).unwrap();
         empty(&common, deletable(&common));
-        assert!(!folder(&common).exists());
+        assert!(!moved.exists());
+        let left: Vec<_> = std::fs::read_dir(&trash)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left.len(), 3, "{left:?}");
+    }
+
+    /// A trash that is a link is never emptied, nor moved into: what it points to isn't the
+    /// repository's.
+    #[cfg(unix)]
+    #[test]
+    fn a_trash_that_is_a_link_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let common = dir.path().join(".git");
+        std::fs::create_dir(&common).unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("kept.gone")).unwrap();
+        std::fs::write(elsewhere.join("kept.gone/file"), "x").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, folder(&common)).unwrap();
+        assert!(deletable(&common).is_empty());
+        empty_now(&common);
+        assert!(elsewhere.join("kept.gone/file").exists());
+        let wt = dir.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        assert!(move_aside(&wt, &common).is_err() && wt.exists());
     }
 }

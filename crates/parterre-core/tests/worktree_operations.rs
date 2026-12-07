@@ -511,7 +511,8 @@ fn a_repository_inside_without_gitmodules_is_left_to_git() {
 #[test]
 fn the_trash_a_quit_left_is_emptied_when_the_repository_is_opened() {
     let (r, _others, _) = repository();
-    let left = r.path().join(".git/parterre-trash/gone-1-2/sub");
+    // Halfway deleted when parterre quit: renamed as git had let go of it.
+    let left = r.path().join(".git/parterre-trash/gone-1-2.gone/sub");
     std::fs::create_dir_all(&left).unwrap();
     std::fs::write(left.join("file"), "x").unwrap();
     let repo = parterre_core::git::load_repo(r.path()).unwrap();
