@@ -155,6 +155,8 @@ impl ParterreApp {
                     }
                 }
             }
+        } else if let (Some(commit), Some(catalog), Some(repo)) = (commit, catalog, &self.repo) {
+            branch.extend(all_locals(repo, catalog, commit, c.blocked()));
         }
         let mut entries = self.history(&c, group);
         for section in [worktree, branch, integrate, remote] {
@@ -609,64 +611,56 @@ pub(super) fn is_pull(item: &Item) -> bool {
     ) || item.label.starts_with(&case(Platform::CURRENT, "Pull "))
 }
 
-/// For deleting what every one of `oids` has, one item each: (worktrees, branches).
+/// For deleting what `oids` have between them: (worktrees, branches). Nodes with none of a kind
+/// add nothing to it.
 fn group_deletions(
     repo: &Repo,
     catalog: &Catalog,
     oids: &[Oid],
     busy: bool,
 ) -> (Vec<Entry>, Vec<Entry>) {
-    let p = Platform::CURRENT;
     let blocked = busy.then_some(Why::GitBusy);
-    let all = |each: Vec<Vec<String>>, many: &str, action: Action| -> Option<Entry> {
-        if each.iter().any(Vec::is_empty) {
-            return None;
-        }
-        let names: Vec<String> = each.into_iter().flatten().collect();
-        let label = case(p, &format!("Delete {} {many}", names.len()));
-        Some(
-            Item::new(label, Command::Git(Request::Run(action)))
-                .tip(names.join(", "))
-                .blocked(blocked.clone())
-                .into(),
-        )
-    };
-    let worktrees: Vec<Vec<&parterre_core::branches::Worktree>> = oids
+    let worktrees: Vec<&parterre_core::branches::Worktree> = oids
         .iter()
-        .map(|&o| branches::deletable_worktrees(catalog, o))
+        .flat_map(|&o| branches::deletable_worktrees(catalog, o))
         .collect();
-    let unlocked = worktrees.iter().flatten().all(|w| w.locked.is_none());
-    let worktree = if unlocked {
-        let paths = worktrees.iter().flatten().map(|w| w.path.clone()).collect();
-        all(
-            names_per_node(&worktrees, |w| w.label()),
-            "worktrees",
-            Action::DeleteWorktrees {
-                paths,
-                branches: false,
-            },
-        )
-    } else {
-        None
+    // A locked one greys out the item, saying which.
+    let locked = match worktrees.as_slice() {
+        [one] => branches::locked(one),
+        all => branches::any_locked(all),
     };
+    let worktree = deletions(
+        worktrees.iter().map(|w| w.label()).collect(),
+        "Delete worktree {}",
+        "worktrees",
+        Action::DeleteWorktrees {
+            paths: worktrees.iter().map(|w| w.path.clone()).collect(),
+            branches: false,
+        },
+        locked.map(Why::from).or_else(|| blocked.clone()),
+    );
     let locals: Vec<_> = oids
         .iter()
-        .map(|&o| branches::deletable_locals(repo, catalog, o))
+        .flat_map(|&o| branches::deletable_locals(repo, catalog, o))
         .collect();
     let remotes: Vec<_> = oids
         .iter()
-        .map(|&o| branches::deletable_remotes(repo, catalog, o))
+        .flat_map(|&o| branches::deletable_remotes(repo, catalog, o))
         .collect();
     let branch = [
-        all(
-            names_per_node(&locals, |b| b.name.clone()),
+        deletions(
+            locals.iter().map(|b| b.name.clone()).collect(),
+            "Delete {}",
             "local branches",
-            Action::DeleteBranches(locals.iter().flatten().cloned().collect()),
+            Action::DeleteBranches(locals),
+            blocked.clone(),
         ),
-        all(
-            names_per_node(&remotes, |b| b.name()),
+        deletions(
+            remotes.iter().map(|b| b.name()).collect(),
+            "Delete {}",
             "remote branches",
-            Action::DeleteRemoteBranches(remotes.iter().flatten().cloned().collect()),
+            Action::DeleteRemoteBranches(remotes),
+            blocked,
         ),
     ];
     (
@@ -675,10 +669,45 @@ fn group_deletions(
     )
 }
 
-fn names_per_node<T>(each: &[Vec<T>], name: impl Fn(&T) -> String) -> Vec<Vec<String>> {
-    each.iter()
-        .map(|found| found.iter().map(&name).collect())
-        .collect()
+/// Besides one each in its Delete, one item for all of a node's local branches, when it has
+/// several.
+fn all_locals(repo: &Repo, catalog: &Catalog, commit: Oid, blocked: Option<Why>) -> Option<Entry> {
+    let locals = branches::deletable_locals(repo, catalog, commit);
+    if locals.len() < 2 {
+        return None;
+    }
+    deletions(
+        locals.iter().map(|b| b.name.clone()).collect(),
+        "Delete {}",
+        "local branches",
+        Action::DeleteBranches(locals),
+        blocked,
+    )
+}
+
+/// The item deleting `names` with `action`: labelled by `single` for one, *Delete 3 `many`*
+/// naming them on hover for more, and none for none.
+fn deletions(
+    names: Vec<String>,
+    single: &str,
+    many: &str,
+    action: Action,
+    blocked: Option<Why>,
+) -> Option<Entry> {
+    let p = Platform::CURRENT;
+    let item = match names.as_slice() {
+        [] => return None,
+        [name] => Item::new(
+            case_with(p, single, &[name]),
+            Command::Git(Request::Run(action)),
+        ),
+        _ => Item::new(
+            case(p, &format!("Delete {} {many}", names.len())),
+            Command::Git(Request::Run(action)),
+        )
+        .tip(names.join(", ")),
+    };
+    Some(item.blocked(blocked).into())
 }
 
 /// Its first local branch, else remote branch, tag or other ref, else its short hash.
@@ -700,10 +729,15 @@ fn node_label(scene: &crate::scene::Scene, node: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, Ctx, Entry, Item, case, fill, grey_single_node_items, group_deletions};
+    use super::{
+        Command, Ctx, Entry, Item, all_locals, case, case_with, fill, grey_single_node_items,
+        group_deletions,
+    };
+    use crate::app::branches::Request;
     use crate::app::tool_harness::{git, init, load};
     use crate::keys::Platform;
     use parterre_core::Oid;
+    use parterre_core::branches::Action;
 
     fn label(entry: &Entry) -> String {
         match entry {
@@ -713,42 +747,182 @@ mod tests {
         }
     }
 
-    #[test]
-    fn several_nodes_offer_to_delete_what_they_all_have() {
+    fn tip(entry: &Entry) -> Option<String> {
+        match entry {
+            Entry::Item(i) => i.tip.clone(),
+            _ => None,
+        }
+    }
+
+    fn deleted(entry: &Entry) -> Vec<String> {
+        match entry {
+            Entry::Item(Item {
+                command: Some(Command::Git(Request::Run(Action::DeleteBranches(branches)))),
+                ..
+            }) => branches.iter().map(|b| b.name.clone()).collect(),
+            other => panic!("not a deletion of local branches: {}", label(other)),
+        }
+    }
+
+    /// a, b, origin/r alone, x and y, and main (HEAD), a commit each.
+    fn repository() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path();
         init(p);
-        git(p, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git(p, &["commit", "-q", "--allow-empty", "-m", "a"]);
         git(p, &["branch", "a"]);
-        git(p, &["commit", "-q", "--allow-empty", "-m", "next"]);
+        git(p, &["commit", "-q", "--allow-empty", "-m", "b"]);
         git(p, &["branch", "b"]);
-        git(p, &["commit", "-q", "--allow-empty", "-m", "tip"]);
+        git(p, &["commit", "-q", "--allow-empty", "-m", "r"]);
         git(
             p,
             &["remote", "add", "origin", "https://example.com/demo.git"],
         );
+        git(p, &["update-ref", "refs/remotes/origin/r", "HEAD"]);
+        git(p, &["commit", "-q", "--allow-empty", "-m", "x and y"]);
+        git(p, &["branch", "x"]);
+        git(p, &["branch", "y"]);
+        git(p, &["commit", "-q", "--allow-empty", "-m", "tip"]);
+        dir
+    }
+
+    fn remote_deleted(entry: &Entry) -> Vec<String> {
+        match entry {
+            Entry::Item(Item {
+                command: Some(Command::Git(Request::Run(Action::DeleteRemoteBranches(branches)))),
+                ..
+            }) => branches.iter().map(|b| b.name()).collect(),
+            other => panic!("not a deletion of remote branches: {}", label(other)),
+        }
+    }
+
+    #[test]
+    fn several_nodes_offer_to_delete_what_any_of_them_has() {
+        let dir = repository();
+        let others = tempfile::tempdir().unwrap();
+        let p = dir.path();
         git(p, &["update-ref", "refs/remotes/origin/a", "a"]);
         git(p, &["update-ref", "refs/remotes/origin/b", "b"]);
+        // A branch checked out in another worktree, at origin/r.
+        let w = others.path().join("w");
+        git(
+            p,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "w",
+                &w.to_string_lossy(),
+                "origin/r",
+            ],
+        );
         let (repo, catalog) = load(p);
         let oid = |name: &str| repo.commit(repo.resolve(name).unwrap()).oid;
-        let labels = |oids: &[Oid]| {
-            let (worktrees, branches) = group_deletions(&repo, &catalog, oids, false);
-            worktrees
-                .iter()
-                .chain(&branches)
-                .map(label)
-                .collect::<Vec<_>>()
+        let branches = |names: &[&str]| {
+            let oids: Vec<Oid> = names.iter().map(|n| oid(n)).collect();
+            group_deletions(&repo, &catalog, &oids, false).1
         };
+        let labels = |names: &[&str]| branches(names).iter().map(label).collect::<Vec<_>>();
         let p = Platform::CURRENT;
         assert_eq!(
-            labels(&[oid("a"), oid("b")]),
+            labels(&["a", "b"]),
             [
                 case(p, "Delete 2 local branches"),
                 case(p, "Delete 2 remote branches")
             ]
         );
-        // The current branch can't go, and HEAD has no remote-tracking branch.
-        assert!(labels(&[oid("a"), oid("HEAD")]).is_empty());
+        // The current branch and one checked out in a worktree can't go: their nodes add no
+        // local branch, as a remote branch's node doesn't.
+        for with in ["HEAD", "origin/r"] {
+            let found = branches(&[with, "a", "b"]);
+            assert_eq!(label(&found[0]), case(p, "Delete 2 local branches"));
+            assert_eq!(tip(&found[0]).as_deref(), Some("a, b"));
+            assert_eq!(deleted(&found[0]), ["a", "b"]);
+        }
+        let found = branches(&["origin/r", "a", "b"]);
+        assert_eq!(label(&found[1]), case(p, "Delete 3 remote branches"));
+        assert_eq!(
+            tip(&found[1]).as_deref(),
+            Some("origin/r, origin/a, origin/b")
+        );
+        assert_eq!(
+            remote_deleted(&found[1]),
+            ["origin/r", "origin/a", "origin/b"]
+        );
+        // One between them is offered alone.
+        let found = branches(&["HEAD", "a"]);
+        assert_eq!(label(&found[0]), case_with(p, "Delete {}", &["a"]));
+        assert_eq!(deleted(&found[0]), ["a"]);
+        assert!(labels(&["HEAD"]).is_empty());
+    }
+
+    #[test]
+    fn several_nodes_offer_to_delete_the_worktrees_any_of_them_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let others = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        init(p);
+        for name in ["root", "base", "tip"] {
+            git(p, &["commit", "-q", "--allow-empty", "-m", name]);
+            git(p, &["tag", name]);
+        }
+        let folder = |name: &str| others.path().join(name).to_string_lossy().into_owned();
+        git(
+            p,
+            &["worktree", "add", "-q", "--detach", &folder("a"), "base"],
+        );
+        git(
+            p,
+            &["worktree", "add", "-q", "--detach", &folder("b"), "tip"],
+        );
+        let worktrees = |names: &[&str]| {
+            let (repo, catalog) = load(p);
+            let oids: Vec<Oid> = names
+                .iter()
+                .map(|n| repo.commit(repo.resolve(n).unwrap()).oid)
+                .collect();
+            group_deletions(&repo, &catalog, &oids, false).0
+        };
+        let why = |entry: &Entry| match entry {
+            Entry::Item(i) => i.why_disabled.as_ref().map(|w| w.text().to_owned()),
+            _ => None,
+        };
+        let pl = Platform::CURRENT;
+        // The open, main worktree at the tip is never among them; the root has none.
+        let found = worktrees(&["root", "base", "tip"]);
+        assert_eq!(label(&found[0]), case(pl, "Delete 2 worktrees"));
+        assert_eq!(tip(&found[0]).as_deref(), Some("a, b"));
+        assert_eq!(why(&found[0]), None);
+        git(
+            p,
+            &["worktree", "lock", "--reason", "on a stick", &folder("a")],
+        );
+        // A locked one greys out the item for them all, saying which, and its own.
+        let found = worktrees(&["base", "tip"]);
+        assert_eq!(label(&found[0]), case(pl, "Delete 2 worktrees"));
+        assert_eq!(why(&found[0]).as_deref(), Some("a is locked: on a stick"));
+        let found = worktrees(&["root", "base"]);
+        assert_eq!(
+            label(&found[0]),
+            case_with(pl, "Delete worktree {}", &["a"])
+        );
+        assert_eq!(why(&found[0]).as_deref(), Some("Locked: on a stick"));
+    }
+
+    #[test]
+    fn a_node_with_several_local_branches_offers_one_item_for_them_all() {
+        let dir = repository();
+        let (repo, catalog) = load(dir.path());
+        let oid = |name: &str| repo.commit(repo.resolve(name).unwrap()).oid;
+        let all = all_locals(&repo, &catalog, oid("x"), None).unwrap();
+        assert_eq!(
+            label(&all),
+            case(Platform::CURRENT, "Delete 2 local branches")
+        );
+        assert_eq!(tip(&all).as_deref(), Some("x, y"));
+        assert_eq!(deleted(&all), ["x", "y"]);
+        assert!(all_locals(&repo, &catalog, oid("a"), None).is_none());
     }
 
     fn ctx(p: Platform, node_name: Option<&str>) -> Ctx<'static> {

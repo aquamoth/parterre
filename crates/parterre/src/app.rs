@@ -1121,6 +1121,23 @@ impl ParterreApp {
                     branches: false,
                 })
             }
+            "delete-branch" => {
+                let tips = name
+                    .split(',')
+                    .map(|name| {
+                        catalog
+                            .locals
+                            .iter()
+                            .find(|b| b.name == name)
+                            .map(|b| parterre_core::branches::BranchTip {
+                                name: b.name.clone(),
+                                tip: b.tip,
+                            })
+                            .ok_or_else(|| format!("no local branch named {name}"))
+                    })
+                    .collect::<Result<_, _>>()?;
+                branches::Request::Run(parterre_core::branches::Action::DeleteBranches(tips))
+            }
             "merge" => branches::Request::Merge {
                 theirs: oid(name)?,
                 target: name.to_owned(),

@@ -418,7 +418,8 @@ fn a_worktree_that_loses_nothing_is_confirmed_then_deleted_keeping_its_branch() 
 }
 
 /// Windows deletes no file a program holds open, and git, having let go of the worktree, stops
-/// there and says only "Invalid argument" (#445). The file and the program holding it are named.
+/// there and says only "Invalid argument" (#445). The file and the program holding it are named,
+/// and parterre deletes nothing more (#449): `zz`, which Windows lists after it, is kept.
 #[cfg(windows)]
 #[test]
 fn a_folder_left_behind_names_the_file_in_use_and_the_program_holding_it() {
@@ -427,6 +428,7 @@ fn a_folder_left_behind_names_the_file_in_use_and_the_program_holding_it() {
 
     let (r, others, _) = repository();
     let path = worktree(&r, others.path(), "busy", &["-b", "busy"]);
+    std::fs::write(path.join("zz"), "after the file in use\n").unwrap();
     let action = deletion(&r, "busy");
     let confirm = warning(execute(&r, action.clone(), None));
     let held = std::fs::OpenOptions::new()
@@ -442,6 +444,207 @@ fn a_folder_left_behind_names_the_file_in_use_and_the_program_holding_it() {
     let process = format!("process {}", std::process::id());
     assert!(error.contains(&process), "{error}");
     assert!(!error.contains("Invalid argument"), "{error}");
+    assert!(path.join("file").exists() && path.join("zz").exists());
+}
+
+/// A file named `NUL` in the worktree at `path`, which Windows' own calls take for the null
+/// device: only the `\\?\` form of the path names the file.
+#[cfg(windows)]
+fn reserved_name_file(path: &Path) -> PathBuf {
+    let nul = std::fs::canonicalize(path).unwrap().join("NUL");
+    assert!(
+        nul.as_os_str().to_string_lossy().starts_with(r"\\?\"),
+        "{}",
+        nul.display()
+    );
+    std::fs::write(&nul, "a file, not the device\n").unwrap();
+    assert!(std::fs::symlink_metadata(&nul).unwrap().is_file());
+    nul
+}
+
+/// That git's own `worktree remove`, the `n`th the report has, failed: what parterre then
+/// does is what's tested.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn git_left_it(report: &parterre_core::branches::Report, n: usize) {
+    let step = report
+        .steps
+        .iter()
+        .filter(|s| {
+            s.args
+                .starts_with(&["worktree".to_owned(), "remove".to_owned()])
+        })
+        .nth(n)
+        .expect("git worktree remove ran");
+    assert!(
+        !step.success,
+        "this git deleted the whole folder itself, so the test no longer reaches parterre's own \
+         deletion (#449): {:?}",
+        step.args
+    );
+}
+
+/// Git deletes no file named `NUL`, and leaves the worktree's folder with it in, after letting
+/// go of the worktree (#449). Parterre finishes deleting it, and only it.
+#[cfg(windows)]
+#[test]
+fn a_file_named_nul_is_deleted_with_its_worktree() {
+    let (r, others, _) = repository();
+    let path = worktree(&r, others.path(), "reserved", &["-b", "reserved"]);
+    let beside = worktree(&r, others.path(), "beside", &["-b", "beside"]);
+    reserved_name_file(&path);
+    let action = deletion(&r, "reserved");
+    let approval = warning(execute(&r, action.clone(), None));
+    let report = done(execute(&r, action, Some(&approval)));
+    git_left_it(&report, 0);
+    assert!(!path.exists());
+    assert!(!registered(&r, "reserved"));
+    assert!(beside.join("file").exists() && registered(&r, "beside"));
+}
+
+/// The worktrees after one that had a `NUL` file are deleted too, with their branches (#449).
+#[cfg(windows)]
+#[test]
+fn worktrees_after_one_with_a_file_named_nul_are_deleted_too() {
+    let (r, others, _) = repository();
+    let first = worktree(&r, others.path(), "first", &["-b", "first"]);
+    let second = worktree(&r, others.path(), "second", &["-b", "second"]);
+    reserved_name_file(&first);
+    let action = with_branches(deletions(&r, &["first", "second"]));
+    let approval = warning(execute(&r, action.clone(), None));
+    let report = done(execute(&r, action, Some(&approval)));
+    git_left_it(&report, 0);
+    assert!(!first.exists() && !second.exists());
+    assert!(!registered(&r, "first") && !registered(&r, "second"));
+    assert!(!branch_exists(&r, "first") && !branch_exists(&r, "second"));
+}
+
+/// A worktree git still has inside the folder left behind keeps parterre from deleting the
+/// folder, and it says why (#449). Git itself goes on past `NUL` and deletes what it can,
+/// the inner worktree's files too; only `NUL` and the folders holding it stay.
+#[cfg(windows)]
+#[test]
+fn a_folder_left_behind_holding_another_worktree_is_kept_whole() {
+    let (r, others, _) = repository();
+    let outer = worktree(&r, others.path(), "outer", &["-b", "outer"]);
+    worktree(&r, &outer, "zz", &["-b", "zz"]);
+    let nul = reserved_name_file(&outer);
+    let action = deletion(&r, "outer");
+    let approval = warning(execute(&r, action.clone(), None));
+    let (error, report) = common::failed_with_report(execute(&r, action, Some(&approval)));
+    git_left_it(&report, 0);
+    assert!(!registered(&r, "outer"));
+    assert!(error.contains("which git still has"), "{error}");
+    assert!(std::fs::symlink_metadata(&nul).is_ok() && registered(&r, "zz"));
+}
+
+/// `folder` made read-only until dropped; on Unix only, where that stops a deletion in it.
+#[cfg(unix)]
+struct ReadOnly(PathBuf);
+
+#[cfg(unix)]
+impl ReadOnly {
+    /// None for root, who deletes from a read-only folder all the same.
+    fn make(folder: &Path) -> Option<ReadOnly> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let guard = ReadOnly(folder.to_owned());
+        if std::fs::write(folder.join("probe"), "x").is_ok() {
+            eprintln!("skipped: root deletes from a read-only folder all the same");
+            return None;
+        }
+        Some(guard)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// A folder git left behind that parterre can't delete either is explained as before, and
+/// nothing after it is deleted (#445, #449).
+#[cfg(unix)]
+#[test]
+fn a_folder_left_behind_that_cannot_be_deleted_is_still_explained() {
+    let (r, others, _) = repository();
+    let path = worktree(&r, others.path(), "stuck", &["-b", "stuck"]);
+    let next = worktree(&r, others.path(), "next", &["-b", "next"]);
+    let sub = path.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("kept"), "x").unwrap();
+    let action = deletions(&r, &["stuck", "next"]);
+    let approval = warning(execute(&r, action.clone(), None));
+    let Some(_read_only) = ReadOnly::make(&sub) else {
+        return;
+    };
+    let error = failed(execute(&r, action, Some(&approval)));
+    assert!(!registered(&r, "stuck"));
+    assert!(error.contains("left behind"), "{error}");
+    assert!(error.contains("Delete it yourself"), "{error}");
+    assert!(sub.join("kept").exists());
+    assert!(next.exists() && registered(&r, "next"));
+}
+
+/// A worktree git still has inside the folder left behind is named, and nothing more is
+/// deleted: not "Delete it yourself", which would delete it too (#449).
+#[cfg(unix)]
+#[test]
+fn a_folder_left_behind_holding_another_worktree_is_kept_and_says_why() {
+    let (r, others, _) = repository();
+    let outer = worktree(&r, others.path(), "outer", &["-b", "outer"]);
+    let inner = worktree(&r, &outer, "inner", &["-b", "inner"]);
+    let action = deletion(&r, "outer");
+    let approval = warning(execute(&r, action.clone(), None));
+    let Some(_read_only) = ReadOnly::make(&inner) else {
+        return;
+    };
+    let error = failed(execute(&r, action, Some(&approval)));
+    assert!(!registered(&r, "outer"));
+    assert!(error.contains("which git still has"), "{error}");
+    assert!(error.contains("inner"), "{error}");
+    assert!(!error.contains("Delete it yourself"), "{error}");
+    assert!(inner.join("file").exists() && registered(&r, "inner"));
+}
+
+/// A tree in `folder` deeper than the longest path the system takes: git names each entry by
+/// its whole path and can't delete it, the standard library deletes by handle and can.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn too_deep(folder: &Path) {
+    const PATH_MAX: usize = if cfg!(target_os = "linux") {
+        4096
+    } else {
+        1024
+    };
+    let name = "d".repeat(100);
+    let half: PathBuf = std::iter::repeat_n(name.as_str(), PATH_MAX / 2 / 101 + 1).collect();
+    // Each half is made where its whole path is short enough, then moved below the other.
+    let below = folder.join("below").join(&half);
+    std::fs::create_dir_all(&below).unwrap();
+    let top = folder.join("top");
+    std::fs::create_dir_all(top.join(&half)).unwrap();
+    std::fs::write(top.join(&half).join("file"), "deep\n").unwrap();
+    std::fs::rename(&top, below.join("top")).unwrap();
+}
+
+/// The worktrees after one whose folder git left behind and parterre deleted go too, with
+/// their branches: the `NUL` test's twin where git leaves a folder for another reason (#449).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn worktrees_after_one_too_deep_for_git_are_deleted_too() {
+    let (r, others, _) = repository();
+    let first = worktree(&r, others.path(), "first", &["-b", "first"]);
+    let second = worktree(&r, others.path(), "second", &["-b", "second"]);
+    too_deep(&first);
+    let action = with_branches(deletions(&r, &["first", "second"]));
+    let approval = warning(execute(&r, action.clone(), None));
+    let report = done(execute(&r, action, Some(&approval)));
+    git_left_it(&report, 0);
+    assert!(!first.exists() && !second.exists());
+    assert!(!registered(&r, "first") && !registered(&r, "second"));
+    assert!(!branch_exists(&r, "first") && !branch_exists(&r, "second"));
 }
 
 #[test]

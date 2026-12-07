@@ -60,6 +60,13 @@ pub(crate) fn find(folder: &Path) -> Option<InUse> {
             break;
         }
     }
+    // Win32 takes a reserved name (NUL, CON…) for the device, not the file: no program holds
+    // the file through it, and asking would name the device's users instead (#449).
+    if std::path::absolute(&path)
+        .is_ok_and(|p| p.as_os_str().to_string_lossy().starts_with(r"\\.\"))
+    {
+        return None;
+    }
     let programs = restart_manager::holders(&path)?;
     if programs.is_empty() {
         return None;

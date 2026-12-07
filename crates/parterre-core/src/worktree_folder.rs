@@ -83,6 +83,43 @@ pub fn same_path_on_disk(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Deletes `folder`, what git left of a worktree it has let go of: on Windows git deletes no
+/// file with a name Windows reserves, such as `NUL` (#449). The standard library deletes each
+/// entry by handle, relative to its folder's, so such names go too, and a link inside is
+/// deleted, not followed. Nothing is deleted when `folder` is a link itself, or holds one of
+/// the worktrees git still has (`kept`).
+pub(crate) fn remove_left_behind(folder: &Path, kept: &[&Path]) -> Result<(), NotRemoved> {
+    let metadata = std::fs::symlink_metadata(folder).map_err(NotRemoved::Failed)?;
+    // On Windows, a junction or mount point too; not a folder that is some other reparse
+    // point, such as one OneDrive keeps online only.
+    if metadata.file_type().is_symlink() {
+        return Err(NotRemoved::Refused("It is a link.".into()));
+    }
+    if !metadata.is_dir() {
+        return Err(NotRemoved::Refused("It is not a folder.".into()));
+    }
+    let canonical = std::fs::canonicalize(folder).map_err(NotRemoved::Failed)?;
+    let holds = |k: &Path| {
+        k.starts_with(folder) || std::fs::canonicalize(k).is_ok_and(|k| k.starts_with(&canonical))
+    };
+    if let Some(inside) = kept.iter().find(|k| holds(k)) {
+        return Err(NotRemoved::Refused(format!(
+            "It holds worktree {}, which git still has.",
+            inside.display()
+        )));
+    }
+    std::fs::remove_dir_all(folder).map_err(NotRemoved::Failed)
+}
+
+/// Why [`remove_left_behind`] left a folder.
+#[derive(Debug)]
+pub(crate) enum NotRemoved {
+    /// Deleting it isn't safe: why, as a sentence for after "left behind: folder.".
+    Refused(String),
+    /// Deleting it failed, before or partway.
+    Failed(std::io::Error),
+}
+
 /// A folder inside a repository's working tree, where git status there would list it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Inside {
@@ -213,5 +250,73 @@ mod tests {
         // A registered worktree whose folder is gone still takes its name.
         let gone = root.join("fix-2");
         assert_eq!(free_name(root, "fix", &[gone]), "fix-3");
+    }
+
+    #[test]
+    fn a_folder_left_behind_is_deleted_with_all_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("left");
+        std::fs::create_dir_all(left.join("deep/er")).unwrap();
+        std::fs::write(left.join("deep/er/file"), "x").unwrap();
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        remove_left_behind(&left, &[dir.path(), &other]).unwrap();
+        assert!(!left.exists());
+        assert!(other.exists(), "beside it, kept");
+    }
+
+    #[test]
+    fn a_folder_holding_a_worktree_git_still_has_is_kept_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("left");
+        let nested = left.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(left.join("file"), "x").unwrap();
+        assert!(remove_left_behind(&left, &[&nested]).is_err());
+        // Named by a way that only resolving it shows, it is still found.
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let roundabout = other.join("..").join("left").join("nested");
+        assert!(!roundabout.starts_with(&left));
+        assert!(remove_left_behind(&left, &[&roundabout]).is_err());
+        assert!(remove_left_behind(&left, &[&left]).is_err());
+        assert!(left.join("file").exists() && nested.exists());
+    }
+
+    #[test]
+    fn a_file_where_the_folder_was_is_not_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("left");
+        std::fs::write(&file, "x").unwrap();
+        match remove_left_behind(&file, &[]) {
+            Err(NotRemoved::Refused(why)) => assert_eq!(why, "It is not a folder."),
+            other => panic!("{other:?}"),
+        }
+        assert!(file.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_never_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("file"), "x").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        match remove_left_behind(&link, &[]) {
+            Err(NotRemoved::Refused(why)) => assert_eq!(why, "It is a link."),
+            other => panic!("{other:?}"),
+        }
+        assert!(link.exists());
+        let left = dir.path().join("left");
+        std::fs::create_dir(&left).unwrap();
+        std::os::unix::fs::symlink(&target, left.join("inside")).unwrap();
+        remove_left_behind(&left, &[]).unwrap();
+        assert!(!left.exists());
+        assert!(
+            target.join("file").exists(),
+            "the link went, not what it points to"
+        );
     }
 }

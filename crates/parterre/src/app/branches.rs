@@ -139,6 +139,7 @@ fn branch_section(
         plural_name: "local branches",
         name: |b: &BranchTip| b.name.clone(),
         delete: Action::DeleteBranches,
+        whole_node: true,
     };
     deletions.items(
         ui,
@@ -153,6 +154,7 @@ fn branch_section(
         plural_name: "remote branches",
         name: RemoteBranchTip::name,
         delete: Action::DeleteRemoteBranches,
+        whole_node: false,
     };
     remote_deletions.items(
         ui,
@@ -339,13 +341,16 @@ pub(super) fn deletable_remotes(
     found
 }
 
-/// Deleting what's at a node: one item each (*Delete branch* X), or, when every node of a
-/// group has some, one for them all (*Delete 3 branches*).
+/// Deleting what's at a node: one item each (*Delete branch* X), or, when the nodes of a group
+/// have two or more between them, one for them all (*Delete 3 branches*); nodes with none add
+/// nothing. With `whole_node`, a single node's two or more get that item too, besides one each.
 struct Deletions<T> {
     verb: &'static str,
     plural_name: &'static str,
     name: fn(&T) -> String,
     delete: fn(Vec<T>) -> Action,
+    /// Whether one node's several also get one item for them all, besides one each.
+    whole_node: bool,
 }
 
 impl<T: Clone> Deletions<T> {
@@ -358,20 +363,34 @@ impl<T: Clone> Deletions<T> {
         busy: bool,
         request: &mut Option<Request>,
     ) {
-        let each: Vec<Vec<T>> = group.iter().map(|&c| at(c)).collect();
-        if group.len() > 1 && each.iter().all(|found| !found.is_empty()) {
-            let all: Vec<T> = each.into_iter().flatten().collect();
-            let names: Vec<String> = all.iter().map(self.name).collect();
-            let label = format!("Delete {} {}", all.len(), self.plural_name);
-            let delete = Request::Run((self.delete)(all));
-            all_item(ui, label, &names, delete, None, busy, request);
-        } else {
-            let targets: Vec<Target> = at(commit)
-                .into_iter()
-                .map(|t| ((self.name)(&t), Request::Run((self.delete)(vec![t])), None))
+        let several = group.len() > 1;
+        let found: Vec<T> = nodes(&commit, group).iter().flat_map(|&c| at(c)).collect();
+        let one_for_all = found.len() > 1 && (several || self.whole_node);
+        if !(several && one_for_all) {
+            let targets: Vec<Target> = found
+                .iter()
+                .map(|t| {
+                    let delete = Request::Run((self.delete)(vec![t.clone()]));
+                    ((self.name)(t), delete, None)
+                })
                 .collect();
             target_menu(ui, self.verb, &targets, busy, request);
         }
+        if one_for_all {
+            let names: Vec<String> = found.iter().map(self.name).collect();
+            let label = format!("Delete {} {}", found.len(), self.plural_name);
+            let delete = Request::Run((self.delete)(found));
+            all_item(ui, label, &names, delete, None, busy, request);
+        }
+    }
+}
+
+/// The nodes a row's menu acts on: the `group` it's in, else its own `commit`.
+fn nodes<'a>(commit: &'a Oid, group: &'a [Oid]) -> &'a [Oid] {
+    if group.len() > 1 {
+        group
+    } else {
+        std::slice::from_ref(commit)
     }
 }
 
@@ -562,7 +581,7 @@ pub(super) fn stuck_branch(catalog: &Catalog) -> String {
 }
 
 /// *Add worktree here…*, and going to or deleting the other worktrees at the commit, or at
-/// every commit of the `group` it's in.
+/// the commits of the `group` it's in.
 fn worktree_section(
     ui: &mut Ui,
     commit: Oid,
@@ -588,20 +607,13 @@ fn worktree_section(
     };
     let go_to = go_to_targets(catalog, commit);
     target_menu(ui, "Go to worktree", &go_to, false, &mut request);
-    let any_deletable_at = |c: Oid| catalog.worktrees.iter().any(|w| is_deletable_at(w, c));
-    if group.len() > 1 && group.iter().all(|&c| any_deletable_at(c)) {
-        let all: Vec<&Worktree> = group
-            .iter()
-            .flat_map(|&c| deletable_worktrees(catalog, c))
-            .collect();
-        let blocked = all.iter().find_map(|w| {
-            let reason = w.locked.as_ref()?;
-            Some(if reason.is_empty() {
-                format!("{} is locked", w.label())
-            } else {
-                format!("{} is locked: {reason}", w.label())
-            })
-        });
+    let nodes = nodes(&commit, group);
+    let all: Vec<&Worktree> = nodes
+        .iter()
+        .flat_map(|&c| deletable_worktrees(catalog, c))
+        .collect();
+    if group.len() > 1 && all.len() > 1 {
+        let blocked = any_locked(&all);
         let names: Vec<String> = all.iter().map(|w| w.label()).collect();
         let delete = Request::Run(Action::DeleteWorktrees {
             paths: all.iter().map(|w| w.path.clone()).collect(),
@@ -611,7 +623,10 @@ fn worktree_section(
         all_item(ui, label, &names, delete, blocked, busy, &mut request);
         return request;
     }
-    let deletions = worktree_deletions(catalog, commit);
+    let deletions: Vec<Target> = nodes
+        .iter()
+        .flat_map(|&c| worktree_deletions(catalog, c))
+        .collect();
     target_menu(ui, "Delete worktree", &deletions, busy, &mut request);
     request
 }
@@ -654,11 +669,6 @@ fn is_deletable_at(worktree: &Worktree, commit: Oid) -> bool {
 /// *Delete worktree*: each of [`deletable_worktrees`], greyed out while locked. An operation in
 /// progress there doesn't keep one: deleting it ends that too.
 pub(super) fn worktree_deletions(catalog: &Catalog, commit: Oid) -> Vec<Target> {
-    let locked = |w: &Worktree| match &w.locked {
-        Some(reason) if reason.is_empty() => Some("Locked".to_owned()),
-        Some(reason) => Some(format!("Locked: {reason}")),
-        None => None,
-    };
     deletable_worktrees(catalog, commit)
         .into_iter()
         .map(|w| {
@@ -674,8 +684,29 @@ pub(super) fn worktree_deletions(catalog: &Catalog, commit: Oid) -> Vec<Target> 
         .collect()
 }
 
-/// One item for what every node of a group has, such as *Delete 3 worktrees*, naming them on
-/// hover.
+/// Why worktrees can't be deleted together, if one of them is locked.
+pub(super) fn any_locked(worktrees: &[&Worktree]) -> Option<String> {
+    worktrees.iter().find_map(|w| {
+        let reason = w.locked.as_ref()?;
+        Some(if reason.is_empty() {
+            format!("{} is locked", w.label())
+        } else {
+            format!("{} is locked: {reason}", w.label())
+        })
+    })
+}
+
+/// Why a worktree can't be deleted, if it's locked.
+pub(super) fn locked(worktree: &Worktree) -> Option<String> {
+    match &worktree.locked {
+        Some(reason) if reason.is_empty() => Some("Locked".to_owned()),
+        Some(reason) => Some(format!("Locked: {reason}")),
+        None => None,
+    }
+}
+
+/// One item for what the nodes of a group have between them, such as *Delete 3 worktrees*,
+/// naming them on hover.
 fn all_item(
     ui: &mut Ui,
     label: String,
@@ -3013,7 +3044,7 @@ mod tests {
         // One node alone: its own worktrees, as before.
         let (texts, _) = item(base, &[base], None);
         assert!(texts.iter().any(|t| t == "Delete worktree a"), "{texts:?}");
-        // A node with no worktree to delete in the group: only the clicked node's.
+        // A node with no worktree to delete in the group adds nothing.
         let none =
             Oid::from_hex(&git(dir.path(), &["commit-tree", "-m", "x", "HEAD^{tree}"])).unwrap();
         let (texts, _) = item(base, &[base, none], None);
@@ -3022,6 +3053,8 @@ mod tests {
             "{texts:?}"
         );
         assert!(texts.iter().any(|t| t == "Delete worktree a"), "{texts:?}");
+        let (_, asked) = item(none, &[none, tip, base], Some("Delete 2 worktrees"));
+        assert_eq!(names(&asked), ["b", "a"]);
         // The open, main worktree at the tip is never among them.
         let (_, asked) = item(tip, &[tip, base], Some("Delete 2 worktrees"));
         assert_eq!(names(&asked), ["b", "a"]);
@@ -3240,9 +3273,61 @@ mod tests {
         assert_eq!(branch_names(&asked), ["three", "one", "two", "merged"]);
         let (texts, _) = item(base, &[base], None);
         assert!(texts.iter().any(|t| t == "Delete branch"), "{texts:?}");
-        // A node with no branch in the group: only the clicked node's.
+        // A node with no branch in the group adds nothing.
         let none = Oid::from_hex(&git(p, &["commit-tree", "-m", "x", "HEAD^{tree}"])).unwrap();
-        let (texts, _) = item(three, &[three, none], Some("Delete branch three"));
+        let (texts, _) = item(none, &[none, three], Some("Delete branch three"));
+        assert!(
+            !texts.iter().any(|t| t.starts_with("Delete 2")),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn a_group_deletes_whatever_local_branches_its_nodes_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        git(p, &["init", "-q", "-b", "main"]);
+        let commit = |message: &str, branches: &[&str]| {
+            git(p, &["commit", "-q", "--allow-empty", "-m", message]);
+            for branch in branches {
+                git(p, &["branch", branch]);
+            }
+            rev(p, "HEAD")
+        };
+        let a = commit("a", &["a"]);
+        let b = commit("b", &["b"]);
+        let r = commit("r", &[]);
+        git(
+            p,
+            &["remote", "add", "origin", "https://example.com/demo.git"],
+        );
+        git(p, &["update-ref", "refs/remotes/origin/r", "HEAD"]);
+        let others = tempfile::tempdir().unwrap();
+        let w = others.path().join("w").to_string_lossy().into_owned();
+        git(p, &["worktree", "add", "-q", "-b", "w", &w, "HEAD"]);
+        let xy = commit("x and y", &["x", "y"]);
+        let head = commit("tip", &[]);
+        let (repo, catalog) = load(p);
+        let item = |commit, group: &[Oid], click| {
+            menu(
+                |ui| super::row_node_menu(ui, &repo, commit, group, Some(&catalog), false, false),
+                click,
+            )
+        };
+        // HEAD's branch, one checked out in a worktree and a remote one can't go: their nodes
+        // add nothing.
+        for other in [head, r] {
+            let (_, asked) = item(other, &[other, a, b], Some("Delete 2 local branches"));
+            assert_eq!(branch_names(&asked), ["a", "b"]);
+        }
+        // One between them is offered alone.
+        let (_, asked) = item(head, &[head, a], Some("Delete branch a"));
+        assert_eq!(branch_names(&asked), ["a"]);
+        // A node's several: one each, and one for them all.
+        let (texts, asked) = item(xy, &[xy], Some("Delete 2 local branches"));
+        assert!(texts.iter().any(|t| t == "Delete branch"), "{texts:?}");
+        assert_eq!(branch_names(&asked), ["x", "y"]);
+        let (texts, _) = item(a, &[a], None);
         assert!(
             !texts.iter().any(|t| t.starts_with("Delete 2")),
             "{texts:?}"
