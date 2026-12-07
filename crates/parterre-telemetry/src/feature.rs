@@ -474,6 +474,12 @@ pub(crate) mod tests {
         assert_eq!(reached, Range::ALL);
     }
 
+    /// Whether [`record`] hands features on: whether a usage statistics' thread could get them.
+    #[cfg(feature = "send")]
+    pub(crate) fn has_sink() -> bool {
+        SINK.lock().is_ok_and(|sink| sink.is_some())
+    }
+
     pub(crate) fn properties() -> Properties {
         Properties {
             theme: Theme::Dark,

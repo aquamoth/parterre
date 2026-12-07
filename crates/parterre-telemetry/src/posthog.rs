@@ -480,35 +480,37 @@ mod tests {
         (host, received)
     }
 
-    /// The events PostHog was sent, until it has heard nothing for half a second.
-    fn sent(received: &Receiver<Value>) -> Vec<Value> {
+    /// How long the tests wait for an event they expect. Generous, and spent only when it never
+    /// comes: the sending thread may take seconds to start, as asking Windows for the locale and
+    /// time zone now and then does (#330, #440).
+    const ARRIVAL: Duration = Duration::from_secs(30);
+
+    /// The events PostHog was sent until a batch holds one that `last` accepts, that whole batch
+    /// included, waiting at most [`ARRIVAL`]. Never stops on a silence, which a slow start would
+    /// give.
+    fn sent_until(received: &Receiver<Value>, last: impl Fn(&Value) -> bool) -> Vec<Value> {
+        let deadline = Instant::now() + ARRIVAL;
         let mut sent = Vec::new();
-        while let Ok(body) = received.recv_timeout(Duration::from_millis(500)) {
+        while !sent.iter().any(&last) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok(body) = received.recv_timeout(left) else {
+                panic!("not all sent: {sent:?}");
+            };
             assert_eq!(body["api_key"], TOKEN);
             sent.extend(body["batch"].as_array().cloned().unwrap_or_default());
         }
         sent
     }
 
-    /// The events PostHog was sent, up to the close's `Application Backgrounded`, waiting at
-    /// most 10 seconds: the sending thread may still be starting when [`Usage::close`] stops
-    /// waiting for it, as asking Windows for the locale and time zone now and then takes
-    /// seconds (#330).
+    /// The events PostHog was sent, up to the close's `Application Backgrounded`: the sending
+    /// thread may still be starting when [`Usage::close`] stops waiting for it (#330).
     fn sent_until_closed(received: &Receiver<Value>) -> Vec<Value> {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut sent = Vec::new();
-        while !sent
-            .iter()
-            .any(|e: &Value| e["event"] == "Application Backgrounded")
-        {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let Ok(body) = received.recv_timeout(left) else {
-                panic!("not closed: {sent:?}");
-            };
-            assert_eq!(body["api_key"], TOKEN);
-            sent.extend(body["batch"].as_array().cloned().unwrap_or_default());
-        }
-        sent
+        sent_until(received, |e| e["event"] == "Application Backgrounded")
+    }
+
+    /// Whether the event `e` has the property `key` set to `value`.
+    fn has_property(e: &Value, key: &str, value: &str) -> bool {
+        e["properties"][key] == value
     }
 
     #[test]
@@ -519,7 +521,7 @@ mod tests {
         sender.sink()(Feature::Screen(Screen::Log), SESSION.into());
         // Idle since then: the close is in a session of its own.
         sender.close(NEXT_SESSION.into(), Duration::from_secs(10));
-        let sent = sent(&received);
+        let sent = sent_until_closed(&received);
         let names: Vec<_> = sent.iter().map(|e| e["event"].as_str().unwrap()).collect();
         assert_eq!(
             names,
@@ -745,6 +747,7 @@ mod tests {
     /// The facade, [`crate::record`], is the whole process's: one test sends through it.
     #[test]
     fn features_are_sent_while_usage_statistics_are_and_never_otherwise() {
+        use crate::feature::tests::has_sink;
         use crate::{Build, Choices, Usage, record, register};
         const RELEASE: Build = Build {
             send: true,
@@ -775,12 +778,14 @@ mod tests {
             (debug, false, on),
             (without_send, false, on),
         ];
+        // Off: nothing takes the features recorded, and what is sent up to the close below is
+        // the next start's alone, with no `fit`.
         for (build, do_not_track, choices) in off {
             let usage = start(build, do_not_track, choices);
             assert!(usage.is_none(), "{build:?} {do_not_track} {choices:?}");
+            assert!(!has_sink(), "{build:?} {do_not_track} {choices:?}");
             record(Feature::Action(Action::Fit));
         }
-        assert!(sent(&received).is_empty(), "nothing is sent while off");
 
         // On: what is recorded is sent, with the properties registered on every event.
         register(crate::feature::tests::properties());
@@ -800,6 +805,8 @@ mod tests {
                 Some((e["event"].as_str()?, which))
             })
             .collect();
+        let is_fit = |e: &Value| has_property(e, "action", "fit");
+        assert!(!events.iter().any(is_fit), "sent while off: {events:?}");
         for expected in [
             ("$screen", "merge"),
             ("menu_view", "node"),
@@ -828,18 +835,20 @@ mod tests {
             }
         }
 
-        // Closed: nothing more.
-        record(Feature::Action(Action::Fit));
-        assert!(sent(&received).is_empty(), "nothing is sent once closed");
+        // Closed: nothing takes the features recorded.
+        assert!(!has_sink(), "closed");
 
-        // Unticked while sending (dropped): nothing more.
+        // Unticked while sending (dropped): nothing more. A marker handed to the dropped
+        // thread straight, after the `fit`, proves it has read whatever the `fit` could have
+        // put before it, however slowly it started.
         let usage = start(RELEASE, false, on).unwrap();
+        let straight = usage.sender.sink();
         drop(usage);
+        assert!(!has_sink(), "dropped");
         record(Feature::Action(Action::Fit));
-        let after = sent(&received);
-        assert!(
-            after.iter().all(|e| e["event"] != "action_run"),
-            "{after:?}"
-        );
+        straight(Feature::Screen(Screen::Log), SESSION.into());
+        drop(straight);
+        let after = sent_until(&received, |e| has_property(e, "$screen_name", "log"));
+        assert!(!after.iter().any(is_fit), "{after:?}");
     }
 }
