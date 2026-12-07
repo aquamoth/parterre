@@ -88,18 +88,27 @@ pub(crate) fn move_aside(path: &Path, common_dir: &Path) -> io::Result<PathBuf> 
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let to = trash.join(format!("{name}-{}-{nanos}", std::process::id()));
-    match std::fs::rename(path, &to) {
+    let moved = rename_into(path, &to, common_dir);
+    if moved.is_err() {
+        // Made for nothing: a trash left empty would start an emptier at every open.
+        let _ = std::fs::remove_dir(&trash);
+    }
+    moved.map(|()| to)
+}
+
+fn rename_into(path: &Path, to: &Path, common_dir: &Path) -> io::Result<()> {
+    let trash = folder(common_dir);
+    match std::fs::rename(path, to) {
         // The trash was emptied, and deleted, just then.
         Err(e) if e.kind() == io::ErrorKind::NotFound && path.exists() => {
             std::fs::create_dir_all(&trash)?;
             if own_folder(common_dir).is_none() {
                 return Err(io::Error::other("the trash is a link"));
             }
-            std::fs::rename(path, &to)?;
+            std::fs::rename(path, to)
         }
-        other => other?,
+        other => other,
     }
-    Ok(to)
 }
 
 /// Puts back what [`move_aside`] moved, when git would not let go of it after all.
@@ -215,7 +224,11 @@ pub fn empty_now(common_dir: &Path) {
             stuck.extend(empty(common_dir, found));
             continue;
         }
-        // Let go, unless something came in just then: its emptier found this one at it.
+        // Let go, unless something came in just then: its emptier found this one at it. A trash
+        // left empty goes, so that opening the repository starts no emptier.
+        if let Some(trash) = own_folder(common_dir) {
+            let _ = std::fs::remove_dir(trash);
+        }
         drop(lock);
         if fresh(&stuck).is_empty() {
             return;
@@ -446,6 +459,16 @@ mod tests {
         assert!(!wt.exists() && moved.join("a/b/c").exists());
         assert!(moved.starts_with(folder(&common)));
         assert!(empty(&common, deletable(&common)).is_empty());
+        assert!(!folder(&common).exists());
+    }
+
+    /// A move that fails leaves no trash behind, which would start an emptier at every open.
+    #[test]
+    fn a_failed_move_leaves_no_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let common = dir.path().join(".git");
+        std::fs::create_dir(&common).unwrap();
+        assert!(move_aside(&dir.path().join("gone"), &common).is_err());
         assert!(!folder(&common).exists());
     }
 

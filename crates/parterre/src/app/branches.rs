@@ -3582,7 +3582,8 @@ mod tests {
         assert!(!h.shows("Delete anyway"));
     }
 
-    /// A group being deleted says which of it is going, next to its label and *Cancel* (#456).
+    /// A group being deleted says which of it is going, next to its label (#456), with no
+    /// *Cancel* (#465).
     #[test]
     fn deleting_a_group_shows_which_worktree_it_is_at() {
         use parterre_core::branches::{At, Progress};
@@ -3600,12 +3601,12 @@ mod tests {
             revert_from: None,
             live: None,
             progress: Some(progress.clone()),
-            deleting: Vec::new(),
+            deleting: vec![h.path().join("feature-x")],
         });
         // An area is sized in its first frame and shown from the next.
         h.frame();
         h.frame();
-        assert!(h.shows("Delete 7 worktrees") && h.shows("Cancel"));
+        assert!(h.shows("Delete 7 worktrees") && !h.shows("Cancel"));
         assert!(
             !h.shows_part("/7"),
             "nothing before the first: {:?}",
@@ -3682,9 +3683,9 @@ mod tests {
         });
     }
 
-    /// A long folder name is cut to fit, so the notification and *Cancel* stay in the window.
+    /// A long folder name is cut to fit, so the notification stays in the window.
     #[test]
-    fn a_long_folder_name_keeps_cancel_in_the_notification() {
+    fn a_long_folder_name_keeps_the_notification_in_the_window() {
         use parterre_core::branches::{At, Progress};
         let mut h = Harness::new(branches());
         let progress = Progress::default();
@@ -3705,26 +3706,23 @@ mod tests {
             revert_from: None,
             live: None,
             progress: Some(progress),
-            deleting: Vec::new(),
+            deleting: vec![h.path().join("a")],
         });
         for _ in 0..3 {
             h.frame();
         }
-        let rect = |text: &str| {
+        let rect = |starts: &str| {
             h.texts
                 .iter()
-                .find(|(t, _)| t == text)
-                .unwrap_or_else(|| panic!("no {text:?}: {:?}", h.texts))
+                .find(|(t, _)| t.starts_with(starts))
+                .unwrap_or_else(|| panic!("no {starts:?}: {:?}", h.texts))
                 .1
         };
-        let (label, cancel) = (rect("Delete 3 worktrees"), rect("Cancel"));
+        let (label, at) = (rect("Delete 3 worktrees"), rect("2/3 · "));
         // The window is 1600 wide; the notifications are at most 360, 16 from its edge.
         assert!(label.left() > 1600.0 - 16.0 - 360.0, "{label:?}");
-        assert!(cancel.right() <= 1600.0 - 16.0, "{cancel:?}");
-        assert!(
-            (label.center().y - cancel.center().y).abs() < 4.0,
-            "one row"
-        );
+        assert!(at.right() <= 1600.0 - 16.0, "{at:?}");
+        assert!((label.center().y - at.center().y).abs() < 4.0, "one row");
     }
 
     /// The tool counts a group it deletes, from its first worktree to its last, by folder; one
@@ -3772,6 +3770,57 @@ mod tests {
         };
         assert_eq!(progress.get(), Some(at));
         assert!(!folder("first").exists() && !folder("second").exists());
+    }
+
+    /// The question names the programs deleting a worktree kills, and a notice names those
+    /// killed for the worktrees deleted before it was asked again (#465).
+    #[test]
+    fn the_question_names_the_programs_and_a_notice_the_killed() {
+        use parterre_core::branches::{Attention, Branches, Outcome};
+        use parterre_core::holders::Holder;
+        let dir = branches();
+        let others = tempfile::tempdir().unwrap();
+        let folder = others.path().join("busy");
+        git(
+            dir.path(),
+            &["worktree", "add", "-q", &folder.to_string_lossy(), "one"],
+        );
+        let action = Action::DeleteWorktrees {
+            paths: vec![folder],
+            branches: false,
+        };
+        let mut warning = match Branches::new(dir.path()).execute(action, None, &Default::default())
+        {
+            Outcome::Warning(w) => w,
+            other => panic!("{other:?}"),
+        };
+        warning.deletions[0].programs = vec![Holder {
+            name: "node.exe".into(),
+            id: 5678,
+        }];
+        warning.attention = Some(Attention {
+            title: "Killed".into(),
+            message: "first: Code.exe (1234)".into(),
+        });
+        let mut h = Harness::new(dir);
+        let (send, rx) = std::sync::mpsc::channel();
+        h.tool.job = Some(super::Job {
+            path: h.path().to_owned(),
+            label: "Delete worktree busy".into(),
+            opener: egui::ViewportId::ROOT,
+            cancel: Default::default(),
+            rx,
+            go_to: None,
+            cloned: None,
+            revert_from: None,
+            live: None,
+            progress: None,
+            deleting: Vec::new(),
+        });
+        send.send(Outcome::Warning(warning)).unwrap();
+        h.until("the question and the notice", |h| {
+            h.shows("Kills node.exe (5678)") && h.shows("Killed")
+        });
     }
 
     /// A failed operation's notification with `error`, placed and sized.

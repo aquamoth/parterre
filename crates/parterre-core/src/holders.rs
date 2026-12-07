@@ -291,11 +291,16 @@ mod windows {
         let mut opened = Opened::new();
         let mut drives = HashMap::new();
         for id in process_ids() {
-            for (i, folder) in folders.iter().enumerate() {
-                let Some(folder) = folder else { continue };
-                if modules_inside(id, |p| in_folder(p, folder, &mut drives))
-                    && opened.get(id).is_some()
-                {
+            let mut held = vec![false; folders.len()];
+            modules(id, |module| {
+                for (i, folder) in folders.iter().enumerate() {
+                    if let Some(folder) = folder {
+                        held[i] |= in_folder(module, folder, &mut drives);
+                    }
+                }
+            });
+            if held.iter().any(|h| *h) && opened.get(id).is_some() {
+                for (i, _) in held.iter().enumerate().filter(|(_, h)| **h) {
                     holding[i].insert(id);
                 }
             }
@@ -396,29 +401,27 @@ mod windows {
         found
     }
 
-    /// Whether process `id` runs an executable, or has a `.dll` or `.node` loaded, from inside
-    /// `folder`. False for a process it may not look into.
-    fn modules_inside(id: u32, mut inside: impl FnMut(&str) -> bool) -> bool {
+    /// Hands `each` the path of the executable process `id` runs and of every `.dll` or `.node`
+    /// it has loaded, from one snapshot. Nothing for a process it may not look into.
+    fn modules(id: u32, mut each: impl FnMut(&str)) {
         // SAFETY: a snapshot of one process's modules, closed below.
         let snapshot =
             unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, id) };
         if snapshot == INVALID_HANDLE_VALUE {
-            return false;
+            return;
         }
         // SAFETY: plain data, for which all zeroes is valid; `size` is set as the call asks.
         let mut entry: ModuleEntry = unsafe { std::mem::zeroed() };
         entry.size = size_of::<ModuleEntry>() as u32;
-        let mut found = false;
         // SAFETY: `entry` is the size it says.
         let mut more = unsafe { Module32FirstW(snapshot, &mut entry) } != 0;
-        while more && !found {
-            found = inside(&text(&entry.exe_path));
+        while more {
+            each(&text(&entry.exe_path));
             // SAFETY: as above.
             more = unsafe { Module32NextW(snapshot, &mut entry) } != 0;
         }
         // SAFETY: opened above, closed once.
         unsafe { CloseHandle(snapshot) };
-        found
     }
 
     /// Adds to `holding` the processes with a file or folder inside each of `folders` open,

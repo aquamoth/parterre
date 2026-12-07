@@ -69,7 +69,8 @@ fn add_submodule(path: &Path) -> TestRepo {
 }
 
 /// Keeps parterre from moving the worktree at `path` aside (#464), which it never does to one
-/// with submodules: git deletes it in place, and what it leaves is parterre's to explain.
+/// with a `.gitmodules`: git deletes it in place, and what it leaves is parterre's to explain.
+/// The file is untracked, so the deletion is forced, as the files these tests add make it.
 fn deleted_in_place(path: &Path) {
     std::fs::write(path.join(".gitmodules"), "").unwrap();
 }

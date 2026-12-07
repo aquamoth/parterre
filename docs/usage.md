@@ -148,11 +148,14 @@ folder and a greyer fill. From a node's menu (or the *Git* menu, on the selected
   that have two or more between them, *Delete N worktrees* deletes them all after one
   question, which lists what each would lose. Tick *Also delete local branch* there to delete
   their branches too; the question then counts the commits only those branches had. They go
-  one at a time, and the notification says which: `2/3 · feature-b`. Each folder is moved into
-  `parterre-trash` in the repository's git folder (`.git`) and its files deleted after, by a
-  process that goes on when parterre is closed; there is nothing to cancel. On Windows the
-  question names the programs holding something in a folder (`Kills node.exe (5678)`), a
-  terminal or node say, and they are killed when it is deleted (never Explorer or parterre).
+  one at a time, and the notification says which: `2/3 · feature-b`; once started there is
+  nothing to cancel. Each folder is moved into `parterre-trash` in the repository's git folder
+  (`.git`, or a bare repository's own) and its files deleted after, by a process that goes on
+  when parterre is closed. On Windows the question names the programs holding something in a
+  folder (`Kills node.exe (5678)`), a terminal or node say, and they are killed when it is
+  deleted (never Explorer or parterre). A worktree that is locked, has submodules, holds
+  another worktree or is on another drive is deleted by git in place, as before, and nothing
+  is killed for it.
 - *Actions* › *Open in file manager* / *Open in terminal* opens its folder; *Copy folder path*
   copies its path.
 

@@ -1041,7 +1041,8 @@ pub struct Deletion {
     /// The worktree's local branch, which can go with it.
     pub branch: Option<WorktreeBranch>,
     /// The programs holding something in the worktree's folder when it was asked, which
-    /// deleting it kills (#465). Not a loss: they may come and go meanwhile.
+    /// deleting it kills (#465): only one moved aside, which Windows can't while they hold
+    /// it. Not a loss: they may come and go meanwhile.
     pub programs: Vec<Holder>,
     /// The worktree's HEAD or the branch's tip.
     pub(crate) head: Option<Oid>,
@@ -1609,10 +1610,9 @@ impl Branches {
         let worktrees = find_worktrees(catalog, paths)?;
         let (deletions, programs) = std::thread::scope(|s| {
             // Who would be killed, looked for while the losses are, only for the question.
-            let programs = approval.is_none().then(|| {
-                let folders: Vec<PathBuf> = worktrees.iter().map(|w| w.path.clone()).collect();
-                s.spawn(move || holders::find(&folders))
-            });
+            let programs = approval
+                .is_none()
+                .then(|| s.spawn(|| programs_of(catalog, &worktrees)));
             let deletions = worktree_losses(&git, catalog, &worktrees);
             (deletions, programs.map(|p| p.join().expect("holders")))
         });
@@ -1623,8 +1623,7 @@ impl Branches {
         });
         if approved.is_none() {
             // An approval out of date asks again, naming them as the first question did.
-            let paths: Vec<PathBuf> = worktrees.iter().map(|w| w.path.clone()).collect();
-            let programs = programs.unwrap_or_else(|| holders::find(&paths));
+            let programs = programs.unwrap_or_else(|| programs_of(catalog, &worktrees));
             for (d, found) in deletions.iter_mut().zip(programs) {
                 d.programs = found;
             }
@@ -1748,7 +1747,7 @@ impl Branches {
         let paths: Vec<PathBuf> = refused.iter().map(|(p, _)| p.clone()).collect();
         let worktrees = find_worktrees(&after, &paths)?;
         let mut deletions = worktree_losses(git, &after, &worktrees)?;
-        for (d, found) in deletions.iter_mut().zip(holders::find(&paths)) {
+        for (d, found) in deletions.iter_mut().zip(programs_of(&after, &worktrees)) {
             d.programs = found;
         }
         for (d, (_, output)) in deletions.iter_mut().zip(refused) {
@@ -1864,19 +1863,14 @@ struct Moved {
     admin: PathBuf,
 }
 
-/// Moves `wt`'s folder into the trash, when git would delete it all the same: unless forced,
-/// only when git's own checks before deleting a worktree pass, which it skips for a folder it
-/// finds gone. Never one that is locked, has a `.gitmodules`, is a link, or holds another
-/// worktree, which would go with it; a forced one with a checked-out gitlink goes as
-/// `git worktree remove --force` deletes it. Windows renames no folder something holds: a
-/// refusal is tried again briefly, as a scanner lets go, then the programs holding it are
-/// killed and named in `report`. `None` when it stays, for git to delete in place.
-fn move_aside(catalog: &Catalog, wt: &Worktree, force: bool, report: &mut Report) -> Option<Moved> {
+/// The administrative folder of `wt` when its folder can be moved aside: not one that is
+/// locked, has a `.gitmodules`, is a link, or holds another worktree, which would go with it.
+/// The trash keeps what git still has by that folder, named in the worktree's `.git`.
+fn movable(catalog: &Catalog, wt: &Worktree) -> Option<PathBuf> {
     let link = std::fs::symlink_metadata(&wt.path).map_or(true, |m| m.file_type().is_symlink());
     if wt.main || wt.locked.is_some() || link || wt.path.join(".gitmodules").exists() {
         return None;
     }
-    let on_disk = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
     let folder = on_disk(&wt.path);
     let holds = |other: &Path| {
         let inside = |o: &Path, f: &Path| o != f && o.starts_with(f);
@@ -1886,12 +1880,31 @@ fn move_aside(catalog: &Catalog, wt: &Worktree, force: bool, report: &mut Report
     if others.chain([catalog.main.as_path()]).any(holds) {
         return None;
     }
-    let common_dir = &catalog.common_dir;
-    // The trash keeps what git still has by this folder, named in the worktree's `.git`.
     let id = trash::admin_of(&wt.path)?.file_name()?.to_owned();
-    let admin = common_dir.join("worktrees").join(id);
-    if !admin.is_dir() || (!force && git_would_refuse(&wt.path, &admin)) {
+    let admin = catalog.common_dir.join("worktrees").join(id);
+    admin.is_dir().then_some(admin)
+}
+
+fn on_disk(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// Moves `wt`'s folder into the trash when it is [`movable`] and git would delete it all the
+/// same: unless forced, only when git's own checks before deleting a worktree pass, which it
+/// skips for a folder it finds gone; a forced one with a checked-out gitlink goes as
+/// `git worktree remove --force` deletes it. Windows renames no folder something holds:
+/// parterre leaves it if it is its own current folder, a refusal is tried again briefly, as a
+/// scanner lets go, then the programs holding it are killed and named in `report`. `None`
+/// when it stays, for git to delete in place.
+fn move_aside(catalog: &Catalog, wt: &Worktree, force: bool, report: &mut Report) -> Option<Moved> {
+    let admin = movable(catalog, wt)?;
+    if !force && git_would_refuse(&wt.path, &admin) {
         return None;
+    }
+    let common_dir = &catalog.common_dir;
+    // Started in it, parterre holds it as its current folder: it goes where nothing is deleted.
+    if std::env::current_dir().is_ok_and(|cwd| on_disk(&cwd).starts_with(on_disk(&wt.path))) {
+        let _ = std::env::set_current_dir(common_dir);
     }
     let moved = |to| Moved {
         to,
@@ -1912,19 +1925,14 @@ fn move_aside(catalog: &Catalog, wt: &Worktree, force: bool, report: &mut Report
     trash::move_aside(&wt.path, common_dir).ok().map(moved)
 }
 
-/// Whether `git worktree remove` without `--force` refuses the worktree in `folder`: for a
-/// change or an untracked file, or a submodule, checked out or with its repository in the
-/// worktree's `admin` folder.
+/// Whether `git worktree remove` without `--force` refuses the worktree in `folder`, clean as
+/// the losses found it: for a submodule, checked out or with its repository in the worktree's
+/// `admin` folder.
 fn git_would_refuse(folder: &Path, admin: &Path) -> bool {
     if admin.join("modules").exists() {
         return true;
     }
-    let git = Git::new(folder);
-    let status = git.run(&["status", "--porcelain", "--ignore-submodules=none"]);
-    if !status.is_ok_and(|s| s.is_empty()) {
-        return true;
-    }
-    let Ok(index) = git.run(&["ls-files", "--stage", "-z"]) else {
+    let Ok(index) = Git::new(folder).run(&["ls-files", "--stage", "-z"]) else {
         return true;
     };
     index
@@ -1932,6 +1940,25 @@ fn git_would_refuse(folder: &Path, admin: &Path) -> bool {
         .filter_map(|entry| entry.strip_prefix("160000 "))
         .filter_map(|entry| entry.split_once('\t'))
         .any(|(_, path)| folder.join(path).join(".git").exists())
+}
+
+/// For each of `worktrees`, the programs deleting it kills: those holding something in its
+/// folder, when it is [`movable`]. Git deletes the others in place, and kills nothing.
+fn programs_of(catalog: &Catalog, worktrees: &[&Worktree]) -> Vec<Vec<Holder>> {
+    let moving: Vec<&Worktree> = worktrees
+        .iter()
+        .copied()
+        .filter(|w| movable(catalog, w).is_some())
+        .collect();
+    let paths: Vec<PathBuf> = moving.iter().map(|w| w.path.clone()).collect();
+    let mut found = holders::find(&paths).into_iter();
+    worktrees
+        .iter()
+        .map(|w| {
+            let moves = moving.iter().any(|m| std::ptr::eq(*m, *w));
+            moves.then(|| found.next()).flatten().unwrap_or_default()
+        })
+        .collect()
 }
 
 /// Whether a rename failed for something holding the folder: Windows' access denied, or a
