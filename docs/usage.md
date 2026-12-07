@@ -84,7 +84,7 @@ look around.
 | `L`, double-click a node | Show log: the node's history, or with two nodes selected the commits between them (first..second) |
 | `Ctrl+C` (`⌘C` on macOS) | Copy the selected commit's hash |
 | Click a pull request's number | Open the pull request on GitHub |
-| The *Git* menu | On the selected node: show log; compare with HEAD, the working tree or the upstream (with two nodes, with each other); go to, add or delete a worktree; switch to it, set an upstream, create, reset to or delete a branch; merge, cherry-pick or rebase; fetch, pull or push. With several nodes, delete the worktrees, local or remote branches they all have |
+| The *Git* menu | On the selected node: show log; compare with HEAD, the working tree or the upstream (with two nodes, with each other); go to, add or delete a worktree; switch to it, set an upstream, create, reset to or delete a branch; merge, cherry-pick or rebase; fetch, pull or push. With several nodes, delete the worktrees, local or remote branches they have between them |
 | Right-click a node | What the *Git* menu offers for it, under the same headings, without what doesn't apply (pull only on the current branch), and *Mark for comparison*; *Actions* › copy its hash, ref names or folder, open its pull requests or its worktree's folder; select its subtree, return it to the layout, centre the view on it. With several nodes, what acts on them all |
 | `Shift+F10`, the Menu key (Windows) | The right-click menu of what has the keyboard: the selected node, or a list's selected row, in any window |
 | `Esc` | Clear the selection |
@@ -139,16 +139,16 @@ folder and a greyer fill. From a node's menu (or the *Git* menu, on the selected
 - *Go to worktree* makes another worktree the open one. The layout, the view, moved nodes and
   open windows stay: it is the same history.
 - *Delete worktree* deletes one, with its folder, after asking. With several nodes selected
-  that all have worktrees, *Delete N worktrees* deletes them all after one question, which
-  lists what each would lose. Tick *Also delete local branch* there to delete their branches
-  too; the question then counts the commits only those branches had.
+  that have two or more between them, *Delete N worktrees* deletes them all after one
+  question, which lists what each would lose. Tick *Also delete local branch* there to delete
+  their branches too; the question then counts the commits only those branches had.
 - *Actions* › *Open in file manager* / *Open in terminal* opens its folder; *Copy folder path*
   copies its path.
 
 **Branches:** *Create branch at main…* (*here…* in the log; optionally switching to it), *Switch
-to* a branch or a commit (detached), and *Delete* it. With several nodes selected that all have local
-branches, *Delete N local branches* deletes them all. It asks first only when that loses commits,
-and then it lists each branch's.
+to* a branch or a commit (detached), and *Delete* it. With several nodes selected that have two or
+more local branches between them, or one node with two or more, *Delete N local branches*
+deletes them all. It asks first only when that loses commits, and then it lists each branch's.
 
 **The open worktree's branch**, from the graph and the log:
 
