@@ -143,9 +143,9 @@ folder and a greyer fill. From a node's menu (or the *Git* menu, on the selected
   question, which lists what each would lose. Tick *Also delete local branch* there to delete
   their branches too; the question then counts the commits only those branches had. They go
   one at a time, and the notification says which: `2/3 · feature-b`. The folder is moved into
-  `.git/parterre-trash` and its files deleted after, in the background. On Windows the
-  programs holding something in it, a terminal or node say, are killed first (never
-  Explorer), and the notification names them.
+  `.git/parterre-trash` and its files deleted after, by a process that goes on when parterre
+  is closed. On Windows the programs holding something in it, a terminal or node say, are
+  killed first (never Explorer), and the notification names them.
 - *Actions* › *Open in file manager* / *Open in terminal* opens its folder; *Copy folder path*
   copies its path.
 

@@ -338,6 +338,15 @@ fn parse_size(s: &str) -> Result<(f32, f32), String> {
 }
 
 fn main() -> ExitCode {
+    // The emptier of a repository's trash (#464), started detached by a parterre that deleted
+    // a worktree: before the console, whose closing would end it, and anything else.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == "--empty-trash")
+        && let Some(common_dir) = args.next()
+    {
+        parterre_core::trash::empty_now(std::path::Path::new(&common_dir));
+        return ExitCode::SUCCESS;
+    }
     startup::begin();
     parterre_telemetry::set_published(this_build().1);
     console::attach_parent();
@@ -359,6 +368,10 @@ fn run(mut cli: Cli) -> Result<(), String> {
     cli.path = cli.path.take().map(repair_quoted_root);
     // Started from the Dock, the shell's PATH is read while the window comes up (#326).
     parterre_core::shell_path::start();
+    // A deleted worktree's files go in a process of their own, which outlives the window.
+    if let Ok(exe) = std::env::current_exe() {
+        parterre_core::trash::empty_with(exe);
+    }
     let script = cli.script.as_deref().map(read_script).transpose()?;
     let record = match &cli.record {
         Some(path) => Some((path.clone(), record::Format::of(path)?)),

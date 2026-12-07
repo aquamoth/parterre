@@ -4,10 +4,14 @@
 //! `parterre-trash` in the repository's common git dir. What a quit or a crash leaves there
 //! goes the next time the repository is opened. A folder whose worktree git still has, moved
 //! but not yet let go of, is never deleted: it may go back.
+//!
+//! The app empties it in a process of its own, which goes on when the window is closed: the
+//! worktree was deleted, so its files go (#464).
 
-use std::collections::HashSet;
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,11 +19,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// The folder in the common git dir that moved worktrees wait in.
 const FOLDER: &str = "parterre-trash";
 
+/// Beside it, locked by whoever is emptying it: one at a time.
+const LOCK: &str = "parterre-trash.lock";
+
 /// Threads deleting one tree: more add nothing once Defender is the limit (#457).
 const THREADS: usize = 16;
 
-/// The trash folders being emptied now, so that each is emptied by one thread at a time.
-static EMPTYING: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+/// The program that empties a trash when run as `<program> --empty-trash <common dir>`.
+static EMPTIER: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Where `common_dir`'s moved worktrees wait to be deleted.
 pub(crate) fn folder(common_dir: &Path) -> PathBuf {
@@ -71,38 +78,66 @@ pub(crate) fn put_back(moved: &Path, path: &Path) -> io::Result<()> {
     std::fs::rename(moved, path)
 }
 
-/// Empties `common_dir`'s trash on a thread of its own, unless one is at it already. Nothing
-/// is said of what can't be deleted: it is tried again next time.
+/// Has [`empty_in_background`] run `program --empty-trash <common dir>`, a process that
+/// outlives the one that started it, which hands the argument to [`empty_now`]. Without it, a
+/// thread empties the trash, and stops with the process.
+pub fn empty_with(program: PathBuf) {
+    *EMPTIER.lock().unwrap_or_else(|e| e.into_inner()) = Some(program);
+}
+
+/// Empties `common_dir`'s trash in the background: in a process of its own when
+/// [`empty_with`] named the program, else on a thread.
 pub fn empty_in_background(common_dir: &Path) {
-    let trash = folder(common_dir);
-    if !trash.is_dir() || !claim(&trash) {
+    if !folder(common_dir).is_dir() {
+        return;
+    }
+    let program = EMPTIER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(program) = program
+        && start(&program, common_dir).is_ok()
+    {
         return;
     }
     let common_dir = common_dir.to_owned();
-    std::thread::spawn(move || {
-        // What couldn't be deleted is left for next time, not tried again and again.
-        let mut stuck = Vec::new();
-        let fresh = |stuck: &[PathBuf]| -> Vec<PathBuf> {
-            let found = deletable(&common_dir);
-            found.into_iter().filter(|p| !stuck.contains(p)).collect()
-        };
-        loop {
-            let found = fresh(&stuck);
-            if !found.is_empty() {
-                stuck.extend(empty(&common_dir, found));
-                continue;
-            }
-            // Let go, unless something came in just then.
-            release(&trash);
-            if fresh(&stuck).is_empty() || !claim(&trash) {
-                break;
-            }
-        }
-    });
+    std::thread::spawn(move || empty_now(&common_dir));
 }
 
-/// Empties the trash of the repository at `dir`, of what a quit or a crash left there, on a
-/// thread of its own.
+/// Starts the emptier, apart from this process: not in its console, its process group or,
+/// where it may leave it, its Windows job, all of which end with it.
+fn start(program: &Path, common_dir: &Path) -> io::Result<()> {
+    let command = || {
+        let mut cmd = Command::new(program);
+        cmd.arg("--empty-trash")
+            .arg(common_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        cmd
+    };
+    #[cfg(windows)]
+    let child = {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        let detached = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+        // A job that allows no breakaway refuses the flag: then it stays in it.
+        command()
+            .creation_flags(detached | CREATE_BREAKAWAY_FROM_JOB)
+            .spawn()
+            .or_else(|_| command().creation_flags(detached).spawn())?
+    };
+    #[cfg(not(windows))]
+    let child = command().spawn()?;
+    // Reaped when it ends, if this process is still there to.
+    let mut child = child;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+/// Empties the trash of the repository at `dir`, of what a quit or a crash left there, in the
+/// background.
 pub fn empty_left_over(dir: &Path) {
     let dir = dir.to_owned();
     std::thread::spawn(move || {
@@ -112,18 +147,47 @@ pub fn empty_left_over(dir: &Path) {
     });
 }
 
-fn claim(trash: &Path) -> bool {
-    let mut emptying = EMPTYING.lock().unwrap_or_else(|e| e.into_inner());
-    emptying
-        .get_or_insert_with(HashSet::new)
-        .insert(trash.to_owned())
+/// Empties `common_dir`'s trash, and returns once it is empty, or holds only what can't be
+/// deleted now or git still has; at once when another is at it. Nothing is said of what can't
+/// be deleted: it is tried again next time.
+pub fn empty_now(common_dir: &Path) {
+    let Some(mut lock) = claim(common_dir) else {
+        return;
+    };
+    // What couldn't be deleted is left for next time, not tried again and again.
+    let mut stuck = Vec::new();
+    let fresh = |stuck: &[PathBuf]| -> Vec<PathBuf> {
+        let found = deletable(common_dir);
+        found.into_iter().filter(|p| !stuck.contains(p)).collect()
+    };
+    loop {
+        let found = fresh(&stuck);
+        if !found.is_empty() {
+            stuck.extend(empty(common_dir, found));
+            continue;
+        }
+        // Let go, unless something came in just then: its emptier found this one at it.
+        drop(lock);
+        if fresh(&stuck).is_empty() {
+            return;
+        }
+        match claim(common_dir) {
+            Some(again) => lock = again,
+            None => return,
+        }
+    }
 }
 
-fn release(trash: &Path) {
-    let mut emptying = EMPTYING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(set) = emptying.as_mut() {
-        set.remove(trash);
-    }
+/// The lock on `common_dir`'s trash, unless another thread or process holds it.
+fn claim(common_dir: &Path) -> Option<File> {
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(common_dir.join(LOCK))
+        .ok()?;
+    lock.try_lock().ok()?;
+    Some(lock)
 }
 
 /// What in `common_dir`'s trash git has let go of. Windows: by the `\\?\` form of its
