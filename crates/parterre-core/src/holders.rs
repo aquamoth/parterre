@@ -1,32 +1,44 @@
-//! The programs in the way of moving a worktree's folder aside, killed (#464). Windows renames
-//! no folder while any program holds something inside it: a file open, a folder as its current
+//! The programs in the way of moving a worktree's folder aside (#464). Windows renames no
+//! folder while any program holds something inside it: a file open, a folder as its current
 //! folder, a `.node` or `.dll` loaded, an `.exe` running. Those are a terminal, an editor's
-//! helper, node or a compiler server nobody wants once the worktree is being deleted. Explorer
-//! is never killed. Elsewhere an open file stops no rename, so nothing is.
+//! helper, node or a compiler server nobody wants once the worktree is being deleted: the
+//! question to delete it names them (#465), and the deletion kills them. Explorer, parterre and
+//! services are never killed. Elsewhere an open file stops no rename, so nothing is.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// A program killed, as Windows names its executable.
+/// A program holding something in a worktree's folder, as Windows names its executable.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Killed {
+pub struct Holder {
     pub name: String,
     pub id: u32,
 }
 
+/// The programs holding something in each of `folders`, in their order: one look for them all.
+#[cfg(windows)]
+pub(crate) fn find(folders: &[PathBuf]) -> Vec<Vec<Holder>> {
+    windows::find(folders)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn find(folders: &[PathBuf]) -> Vec<Vec<Holder>> {
+    vec![Vec::new(); folders.len()]
+}
+
 /// Kills every program holding something in `folder`: who they were.
 #[cfg(windows)]
-pub(crate) fn kill(folder: &Path) -> Vec<Killed> {
+pub(crate) fn kill(folder: &Path) -> Vec<Holder> {
     windows::kill(folder)
 }
 
 #[cfg(not(windows))]
-pub(crate) fn kill(_folder: &Path) -> Vec<Killed> {
+pub(crate) fn kill(_folder: &Path) -> Vec<Holder> {
     Vec::new()
 }
 
 /// `node.exe (5678), Code.exe (1234)`.
-pub fn list(killed: &[Killed]) -> String {
-    killed
+pub fn list(holders: &[Holder]) -> String {
+    holders
         .iter()
         .map(|k| format!("{} ({})", k.name, k.id))
         .collect::<Vec<_>>()
@@ -58,14 +70,15 @@ fn inside(path: &str, folder: &str) -> bool {
 #[cfg(windows)]
 #[allow(unsafe_code, clippy::upper_case_acronyms)]
 mod windows {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle as _;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::mpsc::{self, Receiver, Sender};
+    use std::thread::JoinHandle;
     use std::time::Duration;
 
-    use super::{Killed, inside};
+    use super::{Holder, inside};
 
     type HANDLE = *mut c_void;
     const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
@@ -74,6 +87,7 @@ mod windows {
     const TH32CS_SNAPMODULE32: u32 = 0x10;
     const PROCESS_DUP_HANDLE: u32 = 0x40;
     const PROCESS_TERMINATE: u32 = 0x1;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const DUPLICATE_SAME_ACCESS: u32 = 0x2;
     const FILE_TYPE_DISK: u32 = 0x1;
@@ -148,6 +162,13 @@ mod windows {
         fn TerminateProcess(process: HANDLE, exit_code: u32) -> i32;
         fn WaitForSingleObject(handle: HANDLE, milliseconds: u32) -> u32;
         fn ProcessIdToSessionId(process_id: u32, session_id: *mut u32) -> i32;
+        fn QueryFullProcessImageNameW(
+            process: HANDLE,
+            flags: u32,
+            name: *mut u16,
+            len: *mut u32,
+        ) -> i32;
+        fn CancelSynchronousIo(thread: HANDLE) -> i32;
     }
 
     #[link(name = "ntdll")]
@@ -165,8 +186,8 @@ mod windows {
         String::from_utf16_lossy(&wide[..len])
     }
 
-    /// A process opened to be killed, held from when it is found: its id may be another's
-    /// once it's gone.
+    /// A process opened to be named and killed, held from when it is found: its id may be
+    /// another's once it's gone.
     struct Process(HANDLE);
 
     impl Drop for Process {
@@ -176,57 +197,158 @@ mod windows {
         }
     }
 
-    fn open(id: u32, access: u32) -> Option<Process> {
+    const ACCESS: u32 =
+        PROCESS_DUP_HANDLE | PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+
+    fn open(id: u32) -> Option<Process> {
         // SAFETY: opening a process by id; a null handle is checked.
-        let handle = unsafe { OpenProcess(access, 0, id) };
+        let handle = unsafe { OpenProcess(ACCESS, 0, id) };
         (!handle.is_null()).then_some(Process(handle))
     }
 
-    pub fn kill(folder: &Path) -> Vec<Killed> {
-        let given = folder.to_string_lossy().into_owned();
-        let canonical = std::fs::canonicalize(folder)
-            .map(|f| f.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| given.clone());
-        // A drive's root would take in every program with a file open on it.
-        if folder.components().count() < 3 {
-            return Vec::new();
-        }
-        let mut drives = HashMap::new();
-        let is_inside = |path: &str, drives: &mut HashMap<String, String>| {
-            inside(path, &given)
-                || inside(path, &canonical)
-                || inside(&on_its_volume(path, drives), &canonical)
-        };
-        // SAFETY: no arguments.
-        let me = unsafe { GetCurrentProcessId() };
-        let names = processes();
-        let wanted = |id: u32| {
-            let name = names.get(&id).map_or("", String::as_str);
-            // Itself; the desktop's shell, whose windows let go of a folder being deleted
-            // anyway; the system's own; and services, which aren't the user's to kill.
-            id != me && id > 4 && !name.eq_ignore_ascii_case("explorer.exe") && !service(id)
-        };
-        let mut holding: HashMap<u32, Process> = HashMap::new();
-        for &id in names.keys().filter(|&&id| wanted(id)) {
-            if modules_inside(id, |p| is_inside(p, &mut drives))
-                && let Some(process) = open(id, PROCESS_TERMINATE | SYNCHRONIZE)
-            {
-                holding.insert(id, process);
+    impl Process {
+        /// Its executable's file name, asked of the process itself.
+        fn name(&self) -> String {
+            let mut buffer = vec![0u16; 1024];
+            let mut len = buffer.len() as u32;
+            // SAFETY: `buffer` holds `len` characters; `len` is written back.
+            let named =
+                unsafe { QueryFullProcessImageNameW(self.0, 0, buffer.as_mut_ptr(), &mut len) };
+            if named == 0 {
+                return String::new();
             }
+            let path = String::from_utf16_lossy(&buffer[..len as usize]);
+            path.rsplit(['\\', '/'])
+                .next()
+                .unwrap_or_default()
+                .to_owned()
         }
-        for (id, process) in handles_inside(&canonical, me, &wanted) {
-            holding.entry(id).or_insert(process);
+    }
+
+    /// A folder looked for, as given and as it is on disk. `None` for a drive's root, which
+    /// would take in every program with a file open on it.
+    struct Folder {
+        given: String,
+        canonical: String,
+    }
+
+    impl Folder {
+        fn of(path: &Path) -> Option<Folder> {
+            let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+            if path.components().count() < 3 || canonical.components().count() < 3 {
+                return None;
+            }
+            Some(Folder {
+                given: path.to_string_lossy().into_owned(),
+                canonical: canonical.to_string_lossy().into_owned(),
+            })
         }
-        let mut killed: Vec<Killed> = holding
+    }
+
+    pub fn find(paths: &[PathBuf]) -> Vec<Vec<Holder>> {
+        let (processes, holding) = holding(paths);
+        holding
             .into_iter()
-            .filter(|(_, process)| terminate(process))
-            .map(|(id, _)| Killed {
-                name: names.get(&id).cloned().unwrap_or_default(),
-                id,
+            .map(|ids| {
+                let mut found: Vec<Holder> = ids
+                    .into_iter()
+                    .filter_map(|id| Some(holder(id, processes.get(&id)?)))
+                    .collect();
+                found.sort_by_key(|h| h.id);
+                found
+            })
+            .collect()
+    }
+
+    pub fn kill(path: &Path) -> Vec<Holder> {
+        let (processes, holding) = holding(&[path.to_owned()]);
+        let mut killed: Vec<Holder> = holding
+            .into_iter()
+            .flatten()
+            .filter_map(|id| {
+                let process = processes.get(&id)?;
+                terminate(process).then(|| holder(id, process))
             })
             .collect();
-        killed.sort_by_key(|k| k.id);
+        killed.sort_by_key(|h| h.id);
         killed
+    }
+
+    fn holder(id: u32, process: &Process) -> Holder {
+        Holder {
+            name: process.name(),
+            id,
+        }
+    }
+
+    /// The processes holding something in each of `paths`, by id, and each one opened.
+    fn holding(paths: &[PathBuf]) -> (HashMap<u32, Process>, Vec<HashSet<u32>>) {
+        let folders: Vec<Option<Folder>> = paths.iter().map(|p| Folder::of(p)).collect();
+        let mut holding = vec![HashSet::new(); paths.len()];
+        if folders.iter().all(Option::is_none) {
+            return (HashMap::new(), holding);
+        }
+        let mut opened = Opened::new();
+        let mut drives = HashMap::new();
+        for id in process_ids() {
+            for (i, folder) in folders.iter().enumerate() {
+                let Some(folder) = folder else { continue };
+                if modules_inside(id, |p| in_folder(p, folder, &mut drives))
+                    && opened.get(id).is_some()
+                {
+                    holding[i].insert(id);
+                }
+            }
+        }
+        handles_inside(&folders, &mut opened, &mut holding);
+        let processes = opened
+            .0
+            .into_iter()
+            .filter(|(id, _)| holding.iter().any(|h| h.contains(id)))
+            .filter_map(|(id, process)| Some((id, process?)))
+            .collect();
+        (processes, holding)
+    }
+
+    /// The processes opened so far, each once; `None` for one that may not be looked into, or
+    /// is left alone: this one, other parterres, the desktop's shell (whose windows let go of a
+    /// folder being deleted anyway), the system's own, and services, which aren't the user's.
+    struct Opened(HashMap<u32, Option<Process>>, u32, String);
+
+    impl Opened {
+        fn new() -> Opened {
+            // SAFETY: no arguments.
+            let me = unsafe { GetCurrentProcessId() };
+            let mine = std::env::current_exe()
+                .ok()
+                .and_then(|e| Some(e.file_name()?.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+            Opened(HashMap::new(), me, mine)
+        }
+
+        fn get(&mut self, id: u32) -> Option<&Process> {
+            let (me, mine) = (self.1, &self.2);
+            self.0
+                .entry(id)
+                .or_insert_with(|| {
+                    if id == me || id <= 4 || service(id) {
+                        return None;
+                    }
+                    let process = open(id)?;
+                    let name = process.name();
+                    let left = name.eq_ignore_ascii_case("explorer.exe")
+                        || name.eq_ignore_ascii_case(mine);
+                    (!left).then_some(process)
+                })
+                .as_ref()
+        }
+    }
+
+    /// Whether `path` is in `folder`, as given or on disk, a `subst` drive's too.
+    fn in_folder(path: &str, folder: &Folder, drives: &mut HashMap<String, String>) -> bool {
+        inside(path, &folder.given)
+            || inside(path, &folder.canonical)
+            || inside(&on_its_volume(path, drives), &folder.canonical)
     }
 
     /// Whether process `id` is a service's, in session 0.
@@ -251,9 +373,9 @@ mod windows {
         format!("{}{}", root.trim_end_matches('\\'), &bare[2..])
     }
 
-    /// Every process's id, with its executable's name.
-    fn processes() -> HashMap<u32, String> {
-        let mut found = HashMap::new();
+    /// Every process's id.
+    fn process_ids() -> Vec<u32> {
+        let mut found = Vec::new();
         // SAFETY: a snapshot of the processes, closed below.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
@@ -265,7 +387,7 @@ mod windows {
         // SAFETY: `entry` is the size it says.
         let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
         while more {
-            found.insert(entry.process_id, text(&entry.exe_file));
+            found.push(entry.process_id);
             // SAFETY: as above.
             more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
         }
@@ -299,72 +421,72 @@ mod windows {
         found
     }
 
-    /// The processes with a file or folder inside `folder` open, its current folder among them,
-    /// opened to be killed.
+    /// Adds to `holding` the processes with a file or folder inside each of `folders` open,
+    /// a current folder among them.
     fn handles_inside(
-        folder: &str,
-        me: u32,
-        wanted: &dyn Fn(u32) -> bool,
-    ) -> HashMap<u32, Process> {
-        let mut found = HashMap::new();
+        folders: &[Option<Folder>],
+        opened: &mut Opened,
+        holding: &mut [HashSet<u32>],
+    ) {
         // A file handle of this process's own, open when the table is read, tells which
         // object type files are.
         let Ok(probe) = std::fs::File::open(std::env::current_exe().unwrap_or_default()) else {
-            return found;
+            return;
         };
         let Some(table) = handle_table() else {
-            return found;
+            return;
         };
-        let probe = probe.as_raw_handle() as usize;
+        let (me, probe) = (opened.1 as usize, probe.as_raw_handle() as usize);
         let Some(file_type) = table
             .iter()
-            .find(|h| h.process_id == me as usize && h.handle == probe)
+            .find(|h| h.process_id == me && h.handle == probe)
             .map(|h| h.object_type_index)
         else {
-            return found;
+            return;
         };
-        let access = PROCESS_DUP_HANDLE | PROCESS_TERMINATE | SYNCHRONIZE;
-        let mut processes: HashMap<u32, Option<Process>> = HashMap::new();
         let mut namer = Namer::start();
         for entry in table.iter().filter(|h| h.object_type_index == file_type) {
             let id = entry.process_id as u32;
-            if found.contains_key(&id) || !wanted(id) {
-                continue;
-            }
-            let Some(process) = processes.entry(id).or_insert_with(|| open(id, access)) else {
+            let Some(process) = opened.get(id) else {
                 continue;
             };
-            if namer
-                .name(process, entry.handle)
-                .is_some_and(|p| inside(&p, folder))
-                && let Some(process) = processes.remove(&id).flatten()
-            {
-                found.insert(id, process);
+            let Some(path) = namer.name(process, entry.handle) else {
+                continue;
+            };
+            for (i, folder) in folders.iter().enumerate() {
+                if folder.as_ref().is_some_and(|f| inside(&path, &f.canonical)) {
+                    holding[i].insert(id);
+                }
             }
         }
-        found
     }
 
     /// Names handles on a thread of its own: the name of a file another program is in the
-    /// middle of a synchronous call on waits for that call, which may never end. One that
-    /// takes too long is left to it, and the next named on a new thread.
+    /// middle of a synchronous call on waits for that call, which may never end. One that takes
+    /// too long has its wait cancelled; if that doesn't free the thread, it is left to it, and
+    /// the next named on a new one.
     struct Namer {
         send: Sender<usize>,
         names: Receiver<Option<String>>,
+        thread: JoinHandle<()>,
     }
 
     impl Namer {
         fn start() -> Namer {
             let (send, handles) = mpsc::channel::<usize>();
             let (named, names) = mpsc::channel();
-            std::thread::spawn(move || {
+            let thread = std::thread::spawn(move || {
                 for copy in handles {
                     if named.send(disk_path(copy as HANDLE)).is_err() {
                         break;
                     }
                 }
             });
-            Namer { send, names }
+            Namer {
+                send,
+                names,
+                thread,
+            }
         }
 
         /// The path of the disk file or folder that `process` holds as `handle`.
@@ -386,10 +508,18 @@ mod windows {
                 return None;
             }
             if self.send.send(copy as usize).is_err() {
+                // SAFETY: duplicated above, and the namer never got it.
+                unsafe { CloseHandle(copy) };
                 *self = Namer::start();
                 return None;
             }
-            match self.names.recv_timeout(Duration::from_millis(200)) {
+            let wait = Duration::from_millis(200);
+            if let Ok(path) = self.names.recv_timeout(wait) {
+                return path;
+            }
+            // SAFETY: the namer's own thread, alive while `self` is.
+            unsafe { CancelSynchronousIo(self.thread.as_raw_handle()) };
+            match self.names.recv_timeout(wait) {
                 Ok(path) => path,
                 Err(_) => {
                     *self = Namer::start();
@@ -453,7 +583,8 @@ mod windows {
             let count = usize::from_ne_bytes(buffer[..word].try_into().ok()?);
             let start = 2 * word;
             let size = size_of::<HandleEntry>();
-            if start + count * size > buffer.len() {
+            let end = count.checked_mul(size)?.checked_add(start)?;
+            if end > buffer.len() {
                 return None;
             }
             let entries = (0..count)
@@ -507,11 +638,11 @@ mod tests {
     #[test]
     fn killed_programs_are_listed_tersely() {
         let killed = [
-            Killed {
+            Holder {
                 name: "node.exe".into(),
                 id: 5678,
             },
-            Killed {
+            Holder {
                 name: "Code.exe".into(),
                 id: 1234,
             },

@@ -385,7 +385,8 @@ impl ParterreApp {
         let mut telemetry = privacy::Telemetry::new(privacy, automation.is_scripted());
         if let Some(repo) = &repo {
             telemetry.opened(repo);
-            parterre_core::trash::empty_left_over(&repo.path);
+            // What a quit or a crash left in its trash goes (#464).
+            parterre_core::trash::empty_in_background(repo.common_dir());
         }
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         // Screenshots and recordings show one window: the others go in it.
@@ -842,7 +843,8 @@ impl ParterreApp {
     fn show_opened(&mut self, repo: Repo) {
         self.recent.add(&repo.path);
         self.telemetry.opened(&repo);
-        parterre_core::trash::empty_left_over(&repo.path);
+        // What a quit or a crash left in its trash goes (#464).
+        parterre_core::trash::empty_in_background(repo.common_dir());
         self.show_repo(Some(repo));
     }
 
@@ -1722,7 +1724,13 @@ impl ParterreApp {
             .iter()
             .map(|w| w.path.clone())
             .collect();
-        let paths: Vec<PathBuf> = worktrees.iter().map(|(_, p)| p.clone()).collect();
+        // One being deleted isn't walked: Windows renames no folder a walk is in (#465).
+        let deleting = self.branches.deleting();
+        let paths: Vec<PathBuf> = worktrees
+            .iter()
+            .map(|(_, p)| p.clone())
+            .filter(|p| !deleting.contains(p))
+            .collect();
         self.worktree_sizes.want(ui.ctx(), &paths, &all);
         if worktrees.is_empty() {
             return;

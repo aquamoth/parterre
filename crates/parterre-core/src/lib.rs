@@ -16,7 +16,7 @@ pub mod file_history;
 pub mod find;
 pub mod git;
 pub mod glyphs;
-mod holders;
+pub mod holders;
 pub mod icon;
 mod in_use;
 pub mod layout;

@@ -155,6 +155,11 @@ pub struct Repo {
 }
 
 impl Repo {
+    /// The git dir its worktrees share; empty for one not loaded from git.
+    pub fn common_dir(&self) -> &Path {
+        &self.listing.location.common_dir
+    }
+
     pub fn new(path: PathBuf, commits: Vec<Commit>, refs: Vec<GitRef>, head: Head) -> Repo {
         let by_oid = commits
             .iter()

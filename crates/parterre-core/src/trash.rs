@@ -41,11 +41,27 @@ pub(crate) fn admin_of(folder: &Path) -> Option<PathBuf> {
     Some(folder.join(gitdir))
 }
 
-/// Whether git still has the worktree whose folder is `moved`: the folder may yet go back.
+/// Whether git may still have the worktree whose folder is `moved`, which may yet go back.
+/// Only a `.git` file or an administrative folder known to be gone says it hasn't: one that
+/// can't be read keeps it.
 fn still_had(moved: &Path, common_dir: &Path) -> bool {
-    admin_of(moved)
-        .and_then(|admin| admin.file_name().map(|id| id.to_owned()))
-        .is_some_and(|id| common_dir.join("worktrees").join(id).exists())
+    let text = match std::fs::read_to_string(moved.join(".git")) {
+        Ok(text) => text,
+        Err(e) => return e.kind() != io::ErrorKind::NotFound && moved.join(".git").is_file(),
+    };
+    let id = text
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("gitdir:"))
+        .and_then(|gitdir| Some(Path::new(gitdir.trim()).file_name()?.to_owned()));
+    let Some(id) = id else {
+        return false;
+    };
+    common_dir
+        .join("worktrees")
+        .join(id)
+        .try_exists()
+        .unwrap_or(true)
 }
 
 /// Moves `path` into the trash of `common_dir`, under a name of its own: where it went.
@@ -88,7 +104,7 @@ pub fn empty_with(program: PathBuf) {
 /// Empties `common_dir`'s trash in the background: in a process of its own when
 /// [`empty_with`] named the program, else on a thread.
 pub fn empty_in_background(common_dir: &Path) {
-    if !folder(common_dir).is_dir() {
+    if common_dir.as_os_str().is_empty() || !folder(common_dir).is_dir() {
         return;
     }
     let program = EMPTIER.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -106,8 +122,10 @@ pub fn empty_in_background(common_dir: &Path) {
 fn start(program: &Path, common_dir: &Path) -> io::Result<()> {
     let command = || {
         let mut cmd = Command::new(program);
+        // Not in parterre's current folder, which may be a worktree it deletes next.
         cmd.arg("--empty-trash")
             .arg(common_dir)
+            .current_dir(common_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -163,17 +181,6 @@ fn std_handles_kept() {
             }
         }
     }
-}
-
-/// Empties the trash of the repository at `dir`, of what a quit or a crash left there, in the
-/// background.
-pub fn empty_left_over(dir: &Path) {
-    let dir = dir.to_owned();
-    std::thread::spawn(move || {
-        if let Ok(location) = crate::git::Git::new(&dir).location() {
-            empty_in_background(&location.common_dir);
-        }
-    });
 }
 
 /// Empties `common_dir`'s trash, and returns once it is empty, or holds only what can't be
@@ -410,6 +417,26 @@ mod tests {
         let moved = move_aside(&wt, &common).unwrap();
         assert!(!wt.exists() && moved.join("a/b/c").exists());
         assert!(moved.starts_with(folder(&common)));
+        assert!(empty(&common, deletable(&common)).is_empty());
+        assert!(!folder(&common).exists());
+    }
+
+    /// A tree deeper than the longest path the system takes goes too: the standard library
+    /// deletes it folder by folder where whole paths can't name it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_tree_too_deep_to_name_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let common = dir.path().join(".git");
+        let entry = folder(&common).join("deep");
+        let name = "d".repeat(200);
+        let half: PathBuf = std::iter::repeat_n(name.as_str(), 12).collect();
+        // Each half is made where its whole path is short enough, then moved below the other.
+        std::fs::create_dir_all(entry.join(&half)).unwrap();
+        let top = dir.path().join("top");
+        std::fs::create_dir_all(top.join(&half)).unwrap();
+        std::fs::write(top.join(&half).join("file"), "deep").unwrap();
+        std::fs::rename(&top, entry.join(&half).join("top")).unwrap();
         assert!(empty(&common, deletable(&common)).is_empty());
         assert!(!folder(&common).exists());
     }

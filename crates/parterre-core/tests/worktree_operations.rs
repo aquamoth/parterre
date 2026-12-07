@@ -514,8 +514,28 @@ fn the_trash_a_quit_left_is_emptied_when_the_repository_is_opened() {
     let left = r.path().join(".git/parterre-trash/gone-1-2/sub");
     std::fs::create_dir_all(&left).unwrap();
     std::fs::write(left.join("file"), "x").unwrap();
-    parterre_core::trash::empty_left_over(r.path());
+    let repo = parterre_core::git::load_repo(r.path()).unwrap();
+    parterre_core::trash::empty_in_background(repo.common_dir());
     assert!(trash_emptied(&r));
+}
+
+/// A folder moved aside goes back when git keeps the worktree after all: here it can't delete
+/// the administrative folder.
+#[cfg(unix)]
+#[test]
+fn a_worktree_git_keeps_gets_its_folder_back() {
+    let (r, others, _) = repository();
+    let path = worktree(&r, others.path(), "kept", &["-b", "kept"]);
+    let action = deletion(&r, "kept");
+    let confirm = warning(execute(&r, action.clone(), None));
+    let admin = r.path().join(".git/worktrees/kept");
+    let Some(_read_only) = ReadOnly::make(&admin) else {
+        return;
+    };
+    let outcome = execute(&r, action, Some(&confirm));
+    assert!(!matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    assert!(path.join("file").exists() && registered(&r, "kept"));
+    assert!(git_in(&path, &["status", "--porcelain"]).is_empty());
 }
 
 /// What changed after the confirmation is asked about, and the folder stays where it is.
@@ -533,14 +553,13 @@ fn a_file_added_after_the_confirmation_keeps_the_worktree_where_it_is() {
 }
 
 /// Windows moves no folder a program is in. Whatever is, a terminal or a compiler's server
-/// nobody wants once its worktree goes, is killed, and named (#464).
+/// nobody wants once its worktree goes, is named in the question and killed (#464, #465).
 #[cfg(windows)]
 #[test]
-fn a_program_in_the_worktree_is_killed_and_named() {
+fn a_program_in_the_worktree_is_named_in_the_question_then_killed() {
     let (r, others, _) = repository();
     let path = worktree(&r, others.path(), "busy", &["-b", "busy"]);
     let action = deletion(&r, "busy");
-    let confirm = warning(execute(&r, action.clone(), None));
     let mut shell = std::process::Command::new("cmd")
         .args(["/d", "/c", "echo ready& pause"])
         .current_dir(&path)
@@ -555,6 +574,11 @@ fn a_program_in_the_worktree_is_killed_and_named() {
     )
     .unwrap();
     assert_eq!(ready.trim(), "ready");
+    let confirm = warning(execute(&r, action.clone(), None));
+    assert!(confirm.is_confirmation(), "a program loses no work");
+    let named: Vec<u32> = confirm.deletions[0].programs.iter().map(|p| p.id).collect();
+    assert_eq!(named, [shell.id()], "{:?}", confirm.deletions[0].programs);
+    assert_eq!(confirm.deletions[0].programs[0].name, "cmd.exe");
     let report = done(execute(&r, action, Some(&confirm)));
     let status = shell.wait().unwrap();
     assert!(!status.success(), "killed");

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use parterre_util::{CancelTree, StartError};
 
 use crate::git::{Config, Git, GitError, Listing};
-use crate::holders::{self, Killed};
+use crate::holders::{self, Holder};
 use crate::in_use;
 use crate::operation::{git_args, run, run_or_fail, verify_commit};
 use crate::repo::DEFAULT_ABBREV_LEN;
@@ -1040,6 +1040,9 @@ pub struct Deletion {
     pub refusal: Option<String>,
     /// The worktree's local branch, which can go with it.
     pub branch: Option<WorktreeBranch>,
+    /// The programs holding something in the worktree's folder when it was asked, which
+    /// deleting it kills (#465). Not a loss: they may come and go meanwhile.
+    pub programs: Vec<Holder>,
     /// The worktree's HEAD or the branch's tip.
     pub(crate) head: Option<Oid>,
 }
@@ -1054,6 +1057,7 @@ impl Deletion {
             files: Vec::new(),
             refusal: None,
             branch: None,
+            programs: Vec::new(),
             head: Some(tip),
         }
     }
@@ -1603,7 +1607,19 @@ impl Branches {
         };
         let git = Git::new(&self.path);
         let worktrees = find_worktrees(catalog, paths)?;
-        let deletions = worktree_losses(&git, catalog, &worktrees)?;
+        let (deletions, programs) = std::thread::scope(|s| {
+            // Who would be killed, looked for while the losses are, only for the question.
+            let programs = approval.is_none().then(|| {
+                let folders: Vec<PathBuf> = worktrees.iter().map(|w| w.path.clone()).collect();
+                s.spawn(move || holders::find(&folders))
+            });
+            let deletions = worktree_losses(&git, catalog, &worktrees);
+            (deletions, programs.map(|p| p.join().expect("holders")))
+        });
+        let mut deletions = deletions?;
+        for (d, found) in deletions.iter_mut().zip(programs.unwrap_or_default()) {
+            d.programs = found;
+        }
         let commits = worktree_commits(&deletions, branches);
         let approved = approval.filter(|w| {
             w.action == *action && w.commits == commits && same_losses(&w.deletions, &deletions)
@@ -1655,8 +1671,7 @@ impl Branches {
         let approved =
             |_: Option<Oid>, commits: &[Oid]| commits.iter().all(|c| allowed.contains(c));
         if let Some(failure) = failure {
-            let error = self.after_failure(failure, &gone, &approved, cancel, report);
-            return Err(with_killed(error, report));
+            return Err(self.after_failure(failure, &gone, &approved, cancel, report));
         }
         if !gone.is_empty() {
             let after = Catalog::load(&self.path)?;
@@ -1728,6 +1743,9 @@ impl Branches {
         let paths: Vec<PathBuf> = refused.iter().map(|(p, _)| p.clone()).collect();
         let worktrees = find_worktrees(&after, &paths)?;
         let mut deletions = worktree_losses(git, &after, &worktrees)?;
+        for (d, found) in deletions.iter_mut().zip(holders::find(&paths)) {
+            d.programs = found;
+        }
         for (d, (_, output)) in deletions.iter_mut().zip(refused) {
             d.refusal = Some(output);
         }
@@ -1843,16 +1861,24 @@ struct Moved {
 
 /// Moves `wt`'s folder into the trash, when git would delete it all the same: unless forced,
 /// only when git's own checks before deleting a worktree pass, which it skips for a folder it
-/// finds gone. Never one that is locked or has submodules, which git refuses or treats apart,
-/// nor one holding another worktree, which would go with it. Windows renames no folder
-/// something holds: the programs holding it are killed, and named in `report`. `None` when
-/// it stays, for git to delete in place.
+/// finds gone. Never one that is locked, has a `.gitmodules`, is a link, or holds another
+/// worktree, which would go with it; a forced one with a checked-out gitlink goes as
+/// `git worktree remove --force` deletes it. Windows renames no folder something holds: a
+/// refusal is tried again briefly, as a scanner lets go, then the programs holding it are
+/// killed and named in `report`. `None` when it stays, for git to delete in place.
 fn move_aside(catalog: &Catalog, wt: &Worktree, force: bool, report: &mut Report) -> Option<Moved> {
-    if wt.main || wt.locked.is_some() || wt.path.join(".gitmodules").exists() {
+    let link = std::fs::symlink_metadata(&wt.path).map_or(true, |m| m.file_type().is_symlink());
+    if wt.main || wt.locked.is_some() || link || wt.path.join(".gitmodules").exists() {
         return None;
     }
-    let holds = |other: &Path| other != wt.path && other.starts_with(&wt.path);
-    if catalog.worktrees.iter().any(|w| holds(&w.path)) || holds(&catalog.main) {
+    let on_disk = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+    let folder = on_disk(&wt.path);
+    let holds = |other: &Path| {
+        let inside = |o: &Path, f: &Path| o != f && o.starts_with(f);
+        inside(other, &wt.path) || inside(&on_disk(other), &folder)
+    };
+    let others = catalog.worktrees.iter().map(|w| w.path.as_path());
+    if others.chain([catalog.main.as_path()]).any(holds) {
         return None;
     }
     let common_dir = &catalog.common_dir;
@@ -1866,10 +1892,12 @@ fn move_aside(catalog: &Catalog, wt: &Worktree, force: bool, report: &mut Report
         to,
         admin: admin.clone(),
     };
-    match trash::move_aside(&wt.path, common_dir) {
-        Ok(to) => return Some(moved(to)),
-        Err(error) if !held(&error) => return None,
-        Err(_) => {}
+    for _ in 0..10 {
+        match trash::move_aside(&wt.path, common_dir) {
+            Ok(to) => return Some(moved(to)),
+            Err(error) if !held(&error) => return None,
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
     }
     let killed = holders::kill(&wt.path);
     if killed.is_empty() {
@@ -1907,21 +1935,8 @@ fn held(error: &std::io::Error) -> bool {
     cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32))
 }
 
-/// A failure, with the programs killed before it, which the notice would otherwise not name.
-fn with_killed(error: Error, report: &mut Report) -> Error {
-    match report.attention.take() {
-        Some(killed) if !matches!(error, Error::Cancelled) => Error::Failed(format!(
-            "{}\n\n{}:\n{}",
-            error.to_string().trim(),
-            killed.title,
-            killed.message
-        )),
-        _ => error,
-    }
-}
-
 /// `feature-x: node.exe (5678), Code.exe (1234)`, a line for each worktree.
-fn note_killed(report: &mut Report, name: &str, killed: &[Killed]) {
+fn note_killed(report: &mut Report, name: &str, killed: &[Holder]) {
     let line = format!("{name}: {}", holders::list(killed));
     match &mut report.attention {
         Some(attention) => {
@@ -2145,6 +2160,7 @@ fn worktree_losses(
                     files,
                     refusal: None,
                     branch,
+                    programs: Vec::new(),
                     head: wt.head,
                 })
             })
