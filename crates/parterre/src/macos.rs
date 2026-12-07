@@ -253,7 +253,12 @@ pub mod cli {
         if !parent.is_dir() {
             return Err(std::io::ErrorKind::NotFound.into());
         }
-        let _ = std::fs::remove_file(link);
+        // A link the user can't remove is PermissionDenied, so the administrator is asked; left
+        // there, symlink would fail with AlreadyExists instead (#461).
+        match std::fs::remove_file(link) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         std::os::unix::fs::symlink(program, link)
     }
 

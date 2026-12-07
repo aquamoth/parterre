@@ -2,8 +2,8 @@ use eframe::egui;
 use parterre_core::glyphs;
 use parterre_telemetry::{Channel, Download, Install, Ring, Update, UpdateCheck};
 
+use super::ParterreApp;
 use super::settings_window::SettingsPage;
-use super::{Note, ParterreApp};
 use crate::dialogs::{self, Dialog};
 use crate::self_update::{self, Failure, Fallback, Method, Stage};
 use crate::widgets;
@@ -163,7 +163,7 @@ impl ParterreApp {
             }
             ReleaseAnswer::Notes => {
                 if let Err(e) = crate::browser::open(&update.notes()) {
-                    self.status = Some(Note::Error(e));
+                    self.toast_error("Release notes", e);
                 }
             }
             ReleaseAnswer::Change => self.open_settings(SettingsPage::Privacy),
@@ -186,7 +186,7 @@ impl ParterreApp {
                     _ => Ok(()),
                 };
                 if let Err(e) = opened {
-                    self.status = Some(Note::Error(e));
+                    self.toast_error("Update", e);
                 }
                 self.updating = None;
                 self.release_dialog = None;
@@ -255,10 +255,11 @@ impl ParterreApp {
                     Ok(()) => ctx
                         .send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close),
                     Err(e) => {
-                        self.status = Some(Note::Error(format!(
+                        let error = format!(
                             "parterre is updated, but couldn't start again: {e}. Start it again \
                              to use the new version."
-                        )));
+                        );
+                        self.toast_error("Update", error);
                     }
                 }
                 self.updating = None;
@@ -329,17 +330,17 @@ impl ParterreApp {
         match download {
             Download::Install(install) => {
                 if let Err(e) = crate::browser::open(&install.url) {
-                    self.status = Some(Note::Error(e));
+                    self.toast_error("Download", e);
                 }
             }
             Download::Open(url) => {
                 if let Err(e) = crate::browser::open(url) {
-                    self.status = Some(Note::Error(e));
+                    self.toast_error("Download", e);
                 }
             }
             Download::Copy(command) => {
                 ctx.copy_text((*command).to_owned());
-                self.status = Some(Note::Info(format!("Copied: {command}")));
+                self.toast(&format!("Copied: {command}"));
             }
         }
     }

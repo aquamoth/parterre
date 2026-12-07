@@ -1480,7 +1480,8 @@ const NOTICE_MAX_ERROR_ROWS: usize = 6;
 struct Notice {
     id: u64,
     title: String,
-    path: PathBuf,
+    /// The repository it is about; `None` for parterre's own, such as its settings.
+    path: Option<PathBuf>,
     report: Report,
     error: Option<String>,
     at: f64,
@@ -2117,7 +2118,7 @@ impl Tool {
     fn notice(
         &mut self,
         ctx: &egui::Context,
-        path: PathBuf,
+        path: impl Into<Option<PathBuf>>,
         title: String,
         report: Report,
         error: Option<String>,
@@ -2126,22 +2127,36 @@ impl Tool {
         self.notices.push(Notice {
             id: self.last_notice_id,
             title,
-            path,
+            path: path.into(),
             report,
             error,
-            at: ctx.input(|i| i.time),
+            at: root_time(ctx),
             attention: false,
         });
+        // Added after this frame's notifications were drawn, it shows on the next.
+        ctx.request_repaint_of(ViewportId::ROOT);
     }
 
     fn notify_error(&mut self, ctx: &egui::Context, path: PathBuf, title: String, error: String) {
         self.notice(ctx, path, title, Report::default(), Some(error));
     }
 
+    /// A red notification of something that failed outside the branch tool, such as a reload:
+    /// it stays until dismissed. `path` is the repository it is about, if any.
+    pub fn report_error(
+        &mut self,
+        ctx: &egui::Context,
+        path: Option<PathBuf>,
+        title: &str,
+        error: String,
+    ) {
+        self.notice(ctx, path, title.to_owned(), Report::default(), Some(error));
+    }
+
     /// A green notification of something done outside the branch tool, such as a reload. The
     /// same one again shows it anew rather than adding another.
-    pub fn inform(&mut self, ctx: &egui::Context, path: PathBuf, title: &str) {
-        let at = ctx.input(|i| i.time);
+    pub fn inform(&mut self, ctx: &egui::Context, path: Option<PathBuf>, title: &str) {
+        let at = root_time(ctx);
         if let Some(n) = self
             .notices
             .iter_mut()
@@ -2151,6 +2166,15 @@ impl Tool {
             return;
         }
         self.notice(ctx, path, title.to_owned(), Report::default(), None);
+    }
+
+    /// The notifications shown: each one's title, and its error if it has one.
+    #[cfg(test)]
+    pub fn notices(&self) -> Vec<(&str, Option<&str>)> {
+        self.notices
+            .iter()
+            .map(|n| (n.title.as_str(), n.error.as_deref()))
+            .collect()
     }
 
     /// `merged`: the branches found squash- or rebase-merged, striped in the dialogs' commit
@@ -2500,7 +2524,7 @@ impl Tool {
     }
 
     fn notifications(&mut self, ctx: &egui::Context) {
-        let now = ctx.input(|i| i.time);
+        let now = root_time(ctx);
         self.notices
             .retain(|n| n.error.is_some() || self.notice_details == Some(n.id) || now - n.at < 5.0);
         if !self.notices.is_empty() {
@@ -2591,12 +2615,12 @@ impl Tool {
                                 }
                             }
                             // What failed is likely out of date.
-                            if n.report.suggest_fetch
+                            if let Some(path) = n.path.as_ref().filter(|_| n.report.suggest_fetch)
                                 && ui
                                     .add_enabled(self.job.is_none(), egui::Link::new("Fetch"))
                                     .clicked()
                             {
-                                fetch = Some((n.id, n.path.clone()));
+                                fetch = Some((n.id, path.clone()));
                             }
                         });
                 }
@@ -2620,7 +2644,9 @@ impl Tool {
                 .show(ctx, |ui| {
                     dialogs::fields(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.weak(n.path.display().to_string());
+                            if let Some(path) = &n.path {
+                                ui.weak(path.display().to_string());
+                            }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -2994,6 +3020,12 @@ fn loss_fields(
         });
     }
     show_log
+}
+
+/// The main window's clock, which the notifications shown there expire by, also when one is
+/// raised from another window.
+fn root_time(ctx: &egui::Context) -> f64 {
+    ctx.input_for(ViewportId::ROOT, |i| i.time)
 }
 
 /// What the details dialog of `n` shows, to copy: its error, then each command with what it
@@ -3701,7 +3733,7 @@ mod tests {
         let n = super::Notice {
             id: 1,
             title: "Switch to main failed".into(),
-            path: "/repo".into(),
+            path: Some("/repo".into()),
             report: Report {
                 steps: vec![
                     step(&["stash"], ""),
@@ -3731,7 +3763,7 @@ mod tests {
         let path = h.path().to_owned();
         for _ in 0..3 {
             let ctx = h.ctx.clone();
-            h.tool.inform(&ctx, path.clone(), "Reloaded");
+            h.tool.inform(&ctx, Some(path.clone()), "Reloaded");
             h.frame();
         }
         let shown = h.texts.iter().filter(|(t, _)| t == "Reloaded").count();
