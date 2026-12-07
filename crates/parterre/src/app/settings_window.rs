@@ -83,8 +83,9 @@ const HIGHLIGHT_TIP: &str =
     "Draw the edges of the hovered and selected nodes in the selection colour.";
 const OVERVIEW_TIP: &str = "A small map of the whole graph in the bottom-right corner; click or \
     drag in it to move the view.";
-const STATUS_TIP: &str = "The bar at the bottom: the selected commit or edge, and how many \
-    nodes and commits are shown.";
+const STATUS_TIP: &str = "The bar at the bottom: what is loading, the upstream's ahead|behind, \
+    the selection and its worktrees' size on disk, the repository's folder, the node, commit and \
+    hidden-branch counts, and the zoom.";
 const DIRECTION_TIP: &str = "The side of the graph the newest commits are on.";
 const STASH_TIP: &str = "Show the stash, as a label on the commit it was made on.";
 const LAYER_GAP_TIP: &str = "Space between rows of commits (default 30).";
@@ -367,7 +368,7 @@ impl ParterreApp {
                 }
                 ui.add_space(14.0);
                 if let Some(error) = privacy_page(ui, &mut self.telemetry) {
-                    self.status = Some(super::Note::Error(error));
+                    self.toast_error("Privacy", error);
                 }
             }
             SettingsPage::Manage => self.manage_page(ui),

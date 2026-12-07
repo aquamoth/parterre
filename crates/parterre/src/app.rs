@@ -5,6 +5,7 @@ use std::sync::{Arc, mpsc};
 use eframe::egui::{
     self, Color32, FontId, Key, PointerButton, Pos2, Rect, RichText, Sense, Ui, Vec2, vec2,
 };
+use parterre_core::disk_usage;
 use parterre_core::git::CommitDetails;
 use parterre_core::layout::{Direction, LayoutOptions};
 use parterre_core::physics::{DragModel, RestPlace};
@@ -48,6 +49,7 @@ mod tool_harness;
 mod toolbar;
 mod updates;
 mod viewport;
+mod worktree_sizes;
 
 use toolbar::popup_id;
 pub use toolbar::toolbar_button_id;
@@ -217,7 +219,7 @@ struct Search {
     request_focus: bool,
 }
 
-/// For the status bar, or the settings window's.
+/// The settings window's.
 #[derive(Debug)]
 enum Note {
     Info(String),
@@ -236,7 +238,7 @@ impl Note {
     }
 }
 
-const CORRUPT_SETTINGS_STATUS: &str = "The saved settings were corrupt: defaults restored";
+const CORRUPT_SETTINGS: &str = "The saved settings were corrupt: defaults restored";
 
 pub struct ParterreApp {
     /// The latest snapshot, for new layouts. The scene on screen keeps its own until a new
@@ -275,7 +277,12 @@ pub struct ParterreApp {
     select_after_layout: Vec<Oid>,
     drag: Option<Drag>,
     search: Search,
-    status: Option<Note>,
+    /// Why the repository asked for couldn't be opened, under the welcome screen's buttons.
+    welcome_error: Option<String>,
+    /// For the notifications of what is done outside the branch tool.
+    egui_ctx: egui::Context,
+    /// The selected worktrees' size on disk, in the status bar (#438).
+    worktree_sizes: worktree_sizes::WorktreeSizes,
     show_shortcuts: bool,
     show_legend: bool,
     show_settings: bool,
@@ -392,7 +399,7 @@ impl ParterreApp {
         let frame_limiter = (!vsync && !automation.is_scripted()).then(FrameLimiter::default);
         // On at startup, they weren't turned on by the user: loading them says nothing.
         let pull_requests_were_on = settings.graph.show_pull_requests;
-        ParterreApp {
+        let mut app = ParterreApp {
             title_shown: opening
                 .as_ref()
                 .map_or_else(|| window_title(repo.as_ref()), Opening::title),
@@ -437,9 +444,9 @@ impl ParterreApp {
             select_after_layout: Vec::new(),
             drag: None,
             search: Search::default(),
-            status: corrupt
-                .then(|| Note::Error(CORRUPT_SETTINGS_STATUS.to_owned()))
-                .or_else(|| opening.as_ref().and_then(Opening::status)),
+            welcome_error: None,
+            egui_ctx: cc.egui_ctx.clone(),
+            worktree_sizes: worktree_sizes::WorktreeSizes::default(),
             opening,
             reveal,
             show_shortcuts: false,
@@ -494,7 +501,24 @@ impl ParterreApp {
             cli_install: None,
             #[cfg(target_os = "macos")]
             input_method: Default::default(),
+        };
+        if corrupt {
+            app.toast_error("Settings", CORRUPT_SETTINGS);
         }
+        app
+    }
+
+    /// A red notification, which stays until dismissed.
+    fn toast_error(&mut self, title: &str, error: impl Into<String>) {
+        let path = self.repo.as_ref().map(|r| r.path.clone());
+        self.branches
+            .report_error(&self.egui_ctx, path, title, error.into());
+    }
+
+    /// A green notification, gone after a few seconds.
+    fn toast(&mut self, title: &str) {
+        let path = self.repo.as_ref().map(|r| r.path.clone());
+        self.branches.inform(&self.egui_ctx, path, title);
     }
 
     /// Lays out on a worker thread while the previous scene stays on screen.
@@ -749,7 +773,7 @@ impl ParterreApp {
         frame: &eframe::Frame,
     ) -> Option<rfd::AsyncFileDialog> {
         let (Some(repo), Some(_)) = (&self.repo, &self.scene) else {
-            self.status = Some(Note::Error("Nothing to export yet".into()));
+            self.toast_error("Export", "Nothing to export yet");
             return None;
         };
         let ext = format.extension();
@@ -783,12 +807,10 @@ impl ParterreApp {
         let palette = self.palette(ctx);
         // Not the text size's zoomed pixels per point: the graph's size leaves it out.
         let ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
-        self.status = Some(
-            match export::write(&path, format, scene, &self.settings, &palette, zoom, ppp) {
-                Ok(what) => Note::Info(format!("Saved {} ({what})", path.display())),
-                Err(e) => Note::Error(format!("Could not save {}: {e}", path.display())),
-            },
-        );
+        match export::write(&path, format, scene, &self.settings, &palette, zoom, ppp) {
+            Ok(what) => self.toast(&format!("Saved {} ({what})", path.display())),
+            Err(e) => self.toast_error("Export", format!("{}: {e}", path.display())),
+        }
     }
 
     fn open_folder(&mut self, dir: &Path) {
@@ -801,10 +823,12 @@ impl ParterreApp {
                 if matches!(e, parterre_core::git::GitError::NotARepository(_)) {
                     self.recent.remove(dir);
                 }
-                self.status = Some(Note::Error(format!(
-                    "Could not open {}: {e}",
-                    dir.display()
-                )));
+                // The welcome screen says why under its buttons.
+                if self.repo.is_some() {
+                    self.toast_error("Open", format!("{}: {e}", dir.display()));
+                } else {
+                    self.welcome_error = Some(format!("Could not open {}: {e}", dir.display()));
+                }
             }
         }
     }
@@ -838,7 +862,8 @@ impl ParterreApp {
         self.select_after_layout.clear();
         self.search.hits.clear();
         self.search.current_hit = None;
-        self.status = None;
+        self.welcome_error = None;
+        self.worktree_sizes = worktree_sizes::WorktreeSizes::default();
         self.export_requested = None;
         self.details = Details::default();
         self.log.close();
@@ -928,23 +953,14 @@ impl ParterreApp {
             return;
         }
         match result {
-            Ok(repo) => {
-                let corrupt = self
-                    .status
-                    .as_ref()
-                    .is_some_and(|note| note.text() == CORRUPT_SETTINGS_STATUS);
-                self.show_opened(repo);
-                if corrupt {
-                    self.status = Some(Note::Error(CORRUPT_SETTINGS_STATUS.to_owned()));
-                }
-            }
+            Ok(repo) => self.show_opened(repo),
             Err(e) if opening.named => {
                 let message = format!("Could not open {}: {e}", opening.path.display());
                 eprintln!("parterre: {message}");
-                self.status = Some(Note::Error(message));
+                self.welcome_error = Some(message);
             }
             // The current directory, tried for want of a name, seldom is a repository.
-            Err(_) => self.status = None,
+            Err(_) => {}
         }
     }
 
@@ -955,12 +971,12 @@ impl ParterreApp {
         self.branches.look_at_once();
         match parterre_core::git::load_repo(&path) {
             Ok(repo) => self.show_reloaded(repo),
-            Err(e) => self.status = Some(Note::Error(format!("Reload failed: {e}"))),
+            Err(e) => self.toast_error("Reload", e.to_string()),
         }
     }
 
     fn show_reloaded(&mut self, repo: Repo) {
-        self.install_reloaded(repo, "Reloaded");
+        self.install_reloaded(repo);
         // Anything the watcher has loaded meanwhile may be older than this.
         self.watcher = None;
     }
@@ -1017,9 +1033,9 @@ impl ParterreApp {
                 self.branches.look_at_once();
                 self.show_reloaded(repo);
                 // A graph that hasn't changed looks the same: say it was reloaded.
-                self.branches.inform(ctx, path, "Reloaded");
+                self.branches.inform(ctx, Some(path), "Reloaded");
             }
-            Err(e) => self.status = Some(Note::Error(format!("Reload failed: {e}"))),
+            Err(e) => self.toast_error("Reload", e.to_string()),
         }
     }
 
@@ -1253,8 +1269,7 @@ impl ParterreApp {
                 self.record_moves();
                 let offsets = self.rest_offsets();
                 self.recent.add(&repo.path);
-                let name = repo.display_name();
-                self.install_reloaded(repo, &format!("Went to worktree {name}"));
+                self.install_reloaded(repo);
                 // Moved nodes are remembered by folder: they go along.
                 if self.settings.remember_moves {
                     self.remember_offsets(offsets);
@@ -1263,16 +1278,13 @@ impl ParterreApp {
                 self.watcher = None;
             }
             Err(e) => {
-                self.status = Some(Note::Error(format!(
-                    "Could not go to {}: {e}",
-                    path.display()
-                )));
+                self.toast_error("Go to worktree", format!("{}: {e}", path.display()));
             }
         }
     }
 
     /// A newer snapshot of the same repository.
-    fn install_reloaded(&mut self, repo: Repo, status: &str) {
+    fn install_reloaded(&mut self, repo: Repo) {
         self.select_after_layout = self.selected_commits();
         let origin_moved = self
             .repo
@@ -1287,7 +1299,8 @@ impl ParterreApp {
             self.marked = Some((oid, self.commit_label(oid)));
         }
         self.requested_options = None;
-        self.status = Some(Note::Info(status.into()));
+        // Files may have come and gone with the refs.
+        self.worktree_sizes.measure_again();
     }
 
     fn auto_reload(&mut self, ctx: &egui::Context) {
@@ -1305,7 +1318,7 @@ impl ParterreApp {
             return;
         };
         if !shown.same_refs(&repo) {
-            self.install_reloaded(repo, "Reloaded: the refs changed");
+            self.install_reloaded(repo);
         }
     }
 
@@ -1329,7 +1342,7 @@ impl ParterreApp {
                 };
                 if asked && let Some(origin) = loader.origin() {
                     let status = pull_requests::loaded_status(origin.forge(), count, here);
-                    self.status = Some(Note::Info(status));
+                    self.toast(&status);
                 }
                 self.requested_options = None;
             }
@@ -1377,7 +1390,7 @@ impl ParterreApp {
             pull_requests::DialogAnswer::Close => self.pull_requests_error = None,
             pull_requests::DialogAnswer::Install => {
                 if let Err(e) = crate::browser::open(GH_INSTALL_URL) {
-                    self.status = Some(Note::Error(e));
+                    self.toast_error("Install the GitHub CLI", e);
                 }
             }
         }
@@ -1623,70 +1636,135 @@ impl ParterreApp {
         self.show_log(&nodes);
     }
 
+    /// What is running, then the selection on the left; the counts and the zoom on the right,
+    /// laid out first so that the left's text is cut short rather than overlapping them.
     fn status_bar(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            if self.job.is_some() {
-                ui.spinner();
-                ui.label("Laying out…");
-                ui.separator();
-            }
-            if self.reloading.is_some() {
-                ui.spinner();
-                ui.label("Reloading…");
-                ui.separator();
-            }
-            if self.pull_requests.is_loading() {
-                ui.spinner();
-                ui.label("Loading pull requests…");
-                ui.separator();
-            }
-            if let Some(scene) = &self.scene {
-                if self.settings.graph.show_upstreams {
-                    let selected = self.selection.current();
-                    crate::upstreams::status_ui(ui, scene, self.hovered, selected);
-                }
-                if self.selection.len() > 1 {
-                    ui.label(format!("{} nodes selected ·", self.selection.len()));
-                }
-                if let Some(sel) = self.selection.current() {
-                    let commit = scene.repo.commit(scene.graph.nodes[sel].commit);
-                    ui.monospace(commit.oid.short(scene.repo.abbrev_len));
-                    ui.label(format!(
-                        "{} — {}, {}",
-                        commit.subject, commit.author_name, commit.author_date
-                    ));
-                } else if let Some(e) = self.selected_edge {
-                    let edge = scene.graph.edges[e];
-                    let hidden = match edge.hidden {
-                        0 => String::new(),
-                        n => format!(", {n} commits collapsed"),
-                    };
-                    ui.label(format!("{}{hidden}", edge_summary(scene, edge)));
-                } else {
-                    ui.label(scene.repo.path.display().to_string());
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(format!("{:.0}%", self.view.zoom * 100.0));
-                    ui.separator();
-                    let hidden = match scene.graph.hidden_branches {
-                        0 => String::new(),
-                        1 => " · 1 branch hidden".to_owned(),
-                        n => format!(" · {n} branches hidden"),
-                    };
-                    ui.label(format!(
-                        "{} nodes · {} commits{hidden}",
-                        scene.node_count(),
-                        scene.graph.visible_commits,
-                    ));
-                    if let Some(note) = &self.status {
-                        ui.separator();
-                        status_label(ui, note);
-                    }
-                });
-            } else if let Some(note) = &self.status {
-                status_label(ui, note);
-            }
+        let counts = self.scene.as_ref().map(|scene| {
+            let hidden = match scene.graph.hidden_branches {
+                0 => String::new(),
+                1 => " · 1 branch hidden".to_owned(),
+                n => format!(" · {n} branches hidden"),
+            };
+            format!(
+                "{} nodes · {} commits{hidden}",
+                scene.node_count(),
+                scene.graph.visible_commits,
+            )
         });
+        ui.horizontal(|ui| {
+            let Some(counts) = counts else {
+                self.running_ui(ui);
+                return;
+            };
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(format!("{:.0}%", self.view.zoom * 100.0));
+                ui.separator();
+                ui.label(counts);
+                ui.separator();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    // However much is on the left, it stays clear of the counts.
+                    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                    self.running_ui(ui);
+                    self.selection_ui(ui);
+                });
+            });
+        });
+    }
+
+    fn running_ui(&self, ui: &mut Ui) {
+        let running = [
+            (self.job.is_some(), "Laying out…"),
+            (self.reloading.is_some(), "Reloading…"),
+            (self.pull_requests.is_loading(), "Loading pull requests…"),
+        ];
+        for (_, what) in running.into_iter().filter(|(on, _)| *on) {
+            ui.spinner();
+            ui.label(what);
+            ui.separator();
+        }
+    }
+
+    /// The upstream, how many nodes are selected and their worktrees' size, and the repository's
+    /// folder.
+    fn selection_ui(&mut self, ui: &mut Ui) {
+        let Some(scene) = &self.scene else { return };
+        if self.settings.graph.show_upstreams {
+            let selected = self.selection.current();
+            crate::upstreams::status_ui(ui, scene, self.hovered, selected);
+        }
+        if self.selection.len() > 1 {
+            ui.label(format!("{} nodes selected", self.selection.len()));
+            ui.separator();
+        }
+        self.worktree_size_ui(ui);
+        let Some(scene) = &self.scene else { return };
+        ui.add(egui::Label::new(scene.repo.path.display().to_string()).truncate());
+    }
+
+    /// The total size on disk of the selected nodes' worktrees, each one's in its tooltip.
+    fn worktree_size_ui(&mut self, ui: &mut Ui) {
+        let Some(scene) = &self.scene else { return };
+        let shown = self.settings.graph.show_worktrees;
+        // The newest selection first, as it is measured first.
+        let mut worktrees: Vec<(String, PathBuf)> = Vec::new();
+        for &node in self.selection.nodes.iter().rev() {
+            for w in node_menu::worktrees_of(scene, node, shown) {
+                if !worktrees.iter().any(|(_, p)| *p == w.path) {
+                    worktrees.push((w.label(), w.path.clone()));
+                }
+            }
+        }
+        let all: Vec<PathBuf> = scene
+            .repo
+            .worktrees
+            .iter()
+            .map(|w| w.path.clone())
+            .collect();
+        let paths: Vec<PathBuf> = worktrees.iter().map(|(_, p)| p.clone()).collect();
+        self.worktree_sizes.want(ui.ctx(), &paths, &all);
+        if worktrees.is_empty() {
+            return;
+        }
+        // A size measured before shows until it is measured again; one that failed makes the
+        // total `?`.
+        let (mut total, mut unknown, mut failed) = (0, false, false);
+        let mut rows = Vec::new();
+        for (label, path) in worktrees {
+            let size = match self.worktree_sizes.get(&path) {
+                None => {
+                    unknown = true;
+                    "…".to_owned()
+                }
+                Some(Ok(bytes)) => {
+                    total += bytes;
+                    disk_usage::size_text(*bytes)
+                }
+                Some(Err(e)) => {
+                    failed = true;
+                    e.clone()
+                }
+            };
+            rows.push((label, size));
+        }
+        let response = if unknown {
+            ui.spinner()
+        } else if failed {
+            ui.label("?")
+        } else {
+            ui.label(disk_usage::size_text(total))
+        };
+        response.on_hover_ui(|ui| {
+            egui::Grid::new("worktree-sizes").show(ui, |ui| {
+                for (label, size) in &rows {
+                    ui.label(label);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(size)
+                    });
+                    ui.end_row();
+                }
+            });
+        });
+        ui.separator();
     }
 
     fn welcome(&mut self, ui: &mut Ui) {
@@ -1730,9 +1808,9 @@ impl ParterreApp {
                     }
                 });
             });
-            if let Some(note @ Note::Error(_)) = &self.status {
+            if let Some(error) = &self.welcome_error {
                 ui.add_space(10.0);
-                status_label(ui, note);
+                ui.colored_label(ui.visuals().error_fg_color, error);
             }
             if !self.recent.is_empty() {
                 ui.add_space(24.0);
@@ -2602,11 +2680,6 @@ impl Opening {
         worker::received(&self.rx, || Err("loading stopped unexpectedly".into()))
     }
 
-    fn status(&self) -> Option<Note> {
-        self.named
-            .then(|| Note::Info(format!("Opening {}…", self.path.display())))
-    }
-
     /// The one the repository will have, so that it doesn't change when the repository is in.
     pub fn title(&self) -> String {
         match self.name() {
@@ -2677,15 +2750,6 @@ fn resolve_oid(repo: &Repo, name: &str) -> Result<Oid, String> {
     repo.resolve(name)
         .map(|c| repo.commit(c).oid)
         .ok_or_else(|| format!("no commit named {name}"))
-}
-
-fn status_label(ui: &mut Ui, note: &Note) {
-    let color = if note.is_error() {
-        Color32::RED
-    } else {
-        ui.visuals().weak_text_color()
-    };
-    ui.colored_label(color, note.text());
 }
 
 impl ParterreApp {
@@ -2780,23 +2844,23 @@ impl ParterreApp {
     fn open_pull_request(&mut self, url: &str) {
         usage::action(usage::Action::OpenPullRequest);
         if let Err(e) = crate::browser::open(url) {
-            self.status = Some(Note::Error(e));
+            self.toast_error("Open pull request", e);
         }
     }
 
     fn open_in(&mut self, opener: Opener, dir: &Path) {
-        let opened = match opener {
+        let (opened, title) = match opener {
             Opener::FileManager => {
                 usage::action(usage::Action::OpenFileManager);
-                crate::file_manager::open(dir)
+                (crate::file_manager::open(dir), "Open in file manager")
             }
             Opener::Terminal => {
                 usage::action(usage::Action::OpenTerminal);
-                crate::file_manager::open_terminal(dir)
+                (crate::file_manager::open_terminal(dir), "Open in terminal")
             }
         };
         if let Err(e) = opened {
-            self.status = Some(Note::Error(e));
+            self.toast_error(title, e);
         }
     }
 
@@ -2954,7 +3018,7 @@ impl eframe::App for ParterreApp {
         self.diff_windows(&ctx);
         self.blame_windows(&ctx);
         if let Some(error) = self.about.show(&ctx, self.heard_ring()) {
-            self.status = Some(Note::Error(error));
+            self.toast_error("About", error);
         }
         self.release_dialog(&ctx);
         self.file_drop(&ctx);
@@ -2966,7 +3030,7 @@ impl eframe::App for ParterreApp {
             .show(&ctx, &palette, &self.settings.graph, merged);
         self.merge_tools.show(&ctx);
         if let Some(e) = self.merge_tools.error.take() {
-            self.status = Some(Note::Error(e));
+            self.toast_error("Merge tool", e);
         }
         for (repo, spec) in std::mem::take(&mut self.branches.diff_requests) {
             self.diffs
@@ -3056,9 +3120,90 @@ fn add_input_plugins(ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use eframe::egui::{self, Rect};
 
+    use super::ParterreApp;
+    use super::tool_harness::{assert_no_id_clashes, git, init, raw_input, run_frame};
+    use crate::automation::Automation;
+    use crate::export::Format;
     use crate::focus::tests::Screen;
+
+    const SUBJECT: &str = "A distinctive subject";
+
+    /// The app on a new repository with a commit, its graph laid out.
+    fn app_on_repository() -> (ParterreApp, egui::Context, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        init(dir.path());
+        git(
+            dir.path(),
+            &["commit", "-q", "--allow-empty", "-m", SUBJECT],
+        );
+        let repo = parterre_core::git::load_repo(dir.path()).unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = ParterreApp::new(&cc, None, None, |_| {}, Automation::default(), true, None);
+        app.repo = Some(Arc::new(repo));
+        // The fonts the layout measures with.
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        let start = std::time::Instant::now();
+        while app.scene.is_none() {
+            assert!(start.elapsed().as_secs() < 20, "never laid out");
+            app.ensure_scene(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        (app, ctx, dir)
+    }
+
+    /// The log is for the commit: the status bar names the folder instead (#438).
+    #[test]
+    fn the_status_bar_shows_no_commit_of_the_selected_node() {
+        let (mut app, ctx, dir) = app_on_repository();
+        app.selection.set(Some(0));
+        let input = raw_input(egui::vec2(1280.0, 900.0), Vec::new());
+        let texts = run_frame(&ctx, input, |ui| {
+            egui::Panel::bottom("status").show(ui, |ui| app.status_bar(ui));
+        });
+        assert_no_id_clashes(&texts);
+        let scene = app.scene.as_ref().unwrap();
+        let commit = scene.repo.commit(scene.graph.nodes[0].commit);
+        let hash = commit.oid.short(scene.repo.abbrev_len);
+        let shown = |part: &str| texts.iter().any(|(t, _)| t.contains(part));
+        assert!(!shown(&hash) && !shown(SUBJECT), "{texts:?}");
+        let name = dir.path().file_name().unwrap().to_string_lossy();
+        assert!(shown(&name), "{texts:?}");
+    }
+
+    #[test]
+    fn a_failed_reload_is_an_error_notification() {
+        let (mut app, _ctx, dir) = app_on_repository();
+        std::fs::remove_dir_all(dir.path().join(".git")).unwrap();
+        app.reload();
+        let notices = app.branches.notices();
+        assert!(
+            matches!(notices.as_slice(), [("Reload", Some(_))]),
+            "{notices:?}"
+        );
+    }
+
+    #[test]
+    fn an_export_says_it_saved_or_why_it_could_not() {
+        let (mut app, ctx, dir) = app_on_repository();
+        let missing = dir.path().join("missing").join("graph.svg");
+        app.export(Format::Svg, missing, &ctx);
+        app.export(Format::Svg, dir.path().join("graph.svg"), &ctx);
+        let notices = app.branches.notices();
+        assert!(
+            matches!(
+                notices.as_slice(),
+                [("Export", Some(e)), (saved, None)]
+                    if e.contains("missing") && saved.starts_with("Saved ")
+            ),
+            "{notices:?}"
+        );
+    }
 
     #[test]
     fn the_context_menu_key_shows_what_has_the_keyboard_as_shift_f10_does() {

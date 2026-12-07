@@ -322,10 +322,10 @@ impl ParterreApp {
                 && let Ok(result) = rx.try_recv()
             {
                 self.cli_install = None;
-                self.status = Some(match result {
-                    Ok(message) => super::Note::Info(message),
-                    Err(e) => super::Note::Error(e),
-                });
+                match result {
+                    Ok(message) => self.toast(&message),
+                    Err(e) => self.toast_error("Install command line tool", e),
+                }
             }
             if self.cli_install.is_some() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(200));

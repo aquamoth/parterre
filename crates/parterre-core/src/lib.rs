@@ -10,6 +10,7 @@ pub mod clone;
 pub mod columns;
 pub mod compare;
 pub mod conflicts;
+pub mod disk_usage;
 pub mod file_diff;
 pub mod file_history;
 pub mod find;

@@ -95,6 +95,12 @@ look around.
 | `Esc` (`⌘W` on macOS) | Close the log, compare, diff, blame or settings window |
 | `Alt`+letter, `F10` or `Alt` alone (`⌃F2`, `⇧⌘/` on macOS) | The menu bar from the keyboard: `Alt` with a menu's underlined letter opens it and a letter in it chooses an item; the arrow keys move, `Enter` chooses, `Esc` closes. On macOS, `⌃F2` reaches the menu bar and `⇧⌘/` searches every menu for a command by name |
 
+The status bar shows what is loading, the upstream's ahead|behind, how many nodes are selected,
+the size on disk of the selected nodes' worktrees (hover it for each one's), the repository's
+folder, and on the right the node, commit and hidden-branch counts and the zoom. What is done or
+failed outside the git operations, such as an export or a reload, shows in a notification at the
+bottom right; one that failed stays until closed.
+
 When you drag a node, edges at moved nodes are routed afresh through the gaps between nodes, so
 they lose bends they no longer need and go around nodes that are now in the way. With
 *Remember moved nodes* on (*Settings → Dragging*), parterre keeps your arrangement for each
@@ -144,6 +150,11 @@ folder and a greyer fill. From a node's menu (or the *Git* menu, on the selected
   their branches too; the question then counts the commits only those branches had.
 - *Actions* › *Open in file manager* / *Open in terminal* opens its folder; *Copy folder path*
   copies its path.
+
+Select nodes with worktrees and the status bar shows the space their folders take, every file
+counted, ignored ones such as build output too, but not worktrees nested inside; hover it for
+each worktree's, `?` if one couldn't be read. It is measured once per worktree, and again after
+a reload.
 
 **Branches:** *Create branch at main…* (*here…* in the log; optionally switching to it), *Switch
 to* a branch or a commit (detached), and *Delete* it. With several nodes selected that have two or
