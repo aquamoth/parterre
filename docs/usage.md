@@ -153,7 +153,8 @@ folder and a greyer fill. From a node's menu (or the *Git* menu, on the selected
   (`.git`, or a bare repository's own) and its files deleted after, by a process that goes on
   when parterre is closed. On Windows the question names the programs holding something in a
   folder (`Kills node.exe (5678)`), a terminal or node say, and they are killed when it is
-  deleted (never Explorer or parterre). A worktree that is locked, has submodules, holds
+  deleted (never Explorer or parterre). One with only a file open for writing there isn't
+  named, as looking could fail its write, but is killed too, and the notice after names it. A worktree that is locked, has submodules, holds
   another worktree or is on another drive is deleted by git in place, as before, and nothing
   is killed for it.
 - *Actions* › *Open in file manager* / *Open in terminal* opens its folder; *Copy folder path*

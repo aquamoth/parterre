@@ -591,6 +591,48 @@ fn a_program_in_the_worktree_is_named_in_the_question_then_killed() {
     assert!(trash_emptied(&r), "the trash is emptied");
 }
 
+/// A program writing a file in the worktree isn't looked at for the question: a look holds the
+/// file a moment, and a file written is renamed as soon as it's closed, as git's objects are.
+/// The deletion kills it all the same, and says so (#465).
+#[cfg(windows)]
+#[test]
+fn a_program_writing_in_the_worktree_is_killed_but_not_named_in_the_question() {
+    let (r, others, _) = repository();
+    let path = worktree(&r, others.path(), "writing", &["-b", "writing"]);
+    let action = deletion(&r, "writing");
+    // In the worktree only by the file it writes, untracked: the question asks about it.
+    let log = path.join("log").display().to_string().replace('\'', "''");
+    let open = format!(
+        "$f = [IO.File]::Open('{log}', 'Create', 'Write', 'None'); 'ready'; [Console]::In.ReadLine()"
+    );
+    let mut writer = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &open])
+        .current_dir(others.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(writer.stdout.as_mut().unwrap()),
+        &mut ready,
+    )
+    .unwrap();
+    assert_eq!(ready.trim(), "ready");
+    let confirm = warning(execute(&r, action.clone(), None));
+    assert!(
+        confirm.deletions[0].programs.is_empty(),
+        "{:?}",
+        confirm.deletions[0].programs
+    );
+    let report = done(execute(&r, action, Some(&confirm)));
+    assert!(!writer.wait().unwrap().success(), "killed");
+    assert!(!path.exists() && !registered(&r, "writing"));
+    let attention = report.attention.expect("the killed are named");
+    let writer = format!("writing: powershell.exe ({})", writer.id());
+    assert!(attention.message.contains(&writer), "{}", attention.message);
+}
+
 /// A file named `NUL` goes with the rest of a worktree moved aside: by the path that names it
 /// and not the device (#449, #464).
 #[cfg(windows)]

@@ -15,6 +15,9 @@ pub struct Holder {
 }
 
 /// The programs holding something in each of `folders`, in their order: one look for them all.
+/// Not those with only a file open for writing in it: looking means holding each file a moment,
+/// and a file just written is renamed the moment it's closed, as git writes objects. The
+/// deletion kills them all the same.
 #[cfg(windows)]
 pub(crate) fn find(folders: &[PathBuf]) -> Vec<Vec<Holder>> {
     windows::find(folders)
@@ -89,6 +92,9 @@ mod windows {
     const PROCESS_TERMINATE: u32 = 0x1;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const SYNCHRONIZE: u32 = 0x0010_0000;
+    const FILE_WRITE_DATA: u32 = 0x2;
+    const FILE_APPEND_DATA: u32 = 0x4;
+    const DELETE: u32 = 0x0001_0000;
     const DUPLICATE_SAME_ACCESS: u32 = 0x2;
     const FILE_TYPE_DISK: u32 = 0x1;
     const SYSTEM_EXTENDED_HANDLE_INFORMATION: u32 = 64;
@@ -249,7 +255,7 @@ mod windows {
     }
 
     pub fn find(paths: &[PathBuf]) -> Vec<Vec<Holder>> {
-        let (processes, holding) = holding(paths);
+        let (processes, holding) = holding(paths, Handles::Read);
         holding
             .into_iter()
             .map(|ids| {
@@ -264,7 +270,7 @@ mod windows {
     }
 
     pub fn kill(path: &Path) -> Vec<Holder> {
-        let (processes, holding) = holding(&[path.to_owned()]);
+        let (processes, holding) = holding(&[path.to_owned()], Handles::All);
         let mut killed: Vec<Holder> = holding
             .into_iter()
             .flatten()
@@ -284,8 +290,18 @@ mod windows {
         }
     }
 
+    /// Which open files [`holding`] looks at.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Handles {
+        /// Not those opened for writing or deleting: about to be renamed, maybe, which a
+        /// look at them can make fail.
+        Read,
+        /// All, the folder held and its holders about to be killed.
+        All,
+    }
+
     /// The processes holding something in each of `paths`, by id, and each one opened.
-    fn holding(paths: &[PathBuf]) -> (HashMap<u32, Process>, Vec<HashSet<u32>>) {
+    fn holding(paths: &[PathBuf], handles: Handles) -> (HashMap<u32, Process>, Vec<HashSet<u32>>) {
         let folders: Vec<Option<Folder>> = paths.iter().map(|p| Folder::of(p)).collect();
         let mut holding = vec![HashSet::new(); paths.len()];
         if folders.iter().all(Option::is_none) {
@@ -311,7 +327,7 @@ mod windows {
                 }
             }
         }
-        handles_inside(&folders, &mut opened, &mut holding);
+        handles_inside(&folders, handles, &mut opened, &mut holding);
         let processes = opened
             .0
             .into_iter()
@@ -437,6 +453,7 @@ mod windows {
     /// a current folder among them.
     fn handles_inside(
         folders: &[Option<Folder>],
+        handles: Handles,
         opened: &mut Opened,
         holding: &mut [HashSet<u32>],
     ) {
@@ -457,7 +474,12 @@ mod windows {
             return;
         };
         let mut namer = Namer::start();
-        for entry in table.iter().filter(|h| h.object_type_index == file_type) {
+        const WRITING: u32 = FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE;
+        let looked_at = |h: &&HandleEntry| {
+            h.object_type_index == file_type
+                && (handles == Handles::All || h.granted_access & WRITING == 0)
+        };
+        for entry in table.iter().filter(looked_at) {
             let id = entry.process_id as u32;
             let Some(process) = opened.get(id) else {
                 continue;
