@@ -3806,7 +3806,8 @@ mod tests {
         let mut h = Harness::new(dir);
         let (send, rx) = std::sync::mpsc::channel();
         h.tool.job = Some(super::Job {
-            path: h.path().to_owned(),
+            // The loaded repository's, as the app has it: `/private/var` on macOS, not `/var`.
+            path: h.repo.path.clone(),
             label: "Delete worktree busy".into(),
             opener: egui::ViewportId::ROOT,
             cancel: Default::default(),

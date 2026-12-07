@@ -485,7 +485,10 @@ mod tests {
         let common = dir.path().join(".git");
         let entry = folder(&common).join("deep.gone");
         let name = "d".repeat(200);
-        let half: PathBuf = std::iter::repeat_n(name.as_str(), 12).collect();
+        // Past the longest path the system takes, 1024 bytes on macOS and 4096 on Linux, when
+        // the halves are joined, but not each on its own.
+        let levels = if cfg!(target_os = "macos") { 4 } else { 12 };
+        let half: PathBuf = std::iter::repeat_n(name.as_str(), levels).collect();
         // Each half is made where its whole path is short enough, then moved below the other.
         std::fs::create_dir_all(entry.join(&half)).unwrap();
         let top = dir.path().join("top");
