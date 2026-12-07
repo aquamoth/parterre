@@ -2,7 +2,8 @@
 //! a moment however many files there are, where deleting them takes about 140 µs each on
 //! Windows with Defender on (#457, #463): the files go afterwards, in the background, from
 //! `parterre-trash` in the repository's common git dir. What a quit or a crash leaves there
-//! goes the next time the repository is opened.
+//! goes the next time the repository is opened. A folder whose worktree git still has, moved
+//! but not yet let go of, is never deleted: it may go back.
 
 use std::collections::HashSet;
 use std::io;
@@ -23,6 +24,21 @@ static EMPTYING: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 /// Where `common_dir`'s moved worktrees wait to be deleted.
 pub(crate) fn folder(common_dir: &Path) -> PathBuf {
     common_dir.join(FOLDER)
+}
+
+/// The administrative folder of the worktree in `folder`, as its `.git` file names it:
+/// `<common>/worktrees/<id>`. `None` when it has none.
+pub(crate) fn admin_of(folder: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(folder.join(".git")).ok()?;
+    let gitdir = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    Some(folder.join(gitdir))
+}
+
+/// Whether git still has the worktree whose folder is `moved`: the folder may yet go back.
+fn still_had(moved: &Path, common_dir: &Path) -> bool {
+    admin_of(moved)
+        .and_then(|admin| admin.file_name().map(|id| id.to_owned()))
+        .is_some_and(|id| common_dir.join("worktrees").join(id).exists())
 }
 
 /// Moves `path` into the trash of `common_dir`, under a name of its own: where it went.
@@ -62,15 +78,23 @@ pub fn empty_in_background(common_dir: &Path) {
     if !trash.is_dir() || !claim(&trash) {
         return;
     }
+    let common_dir = common_dir.to_owned();
     std::thread::spawn(move || {
+        // What couldn't be deleted is left for next time, not tried again and again.
+        let mut stuck = Vec::new();
+        let fresh = |stuck: &[PathBuf]| -> Vec<PathBuf> {
+            let found = deletable(&common_dir);
+            found.into_iter().filter(|p| !stuck.contains(p)).collect()
+        };
         loop {
-            empty(&trash);
-            // Moved in meanwhile: go on. Else let go, unless something came in just then.
-            if has_entries(&trash) {
+            let found = fresh(&stuck);
+            if !found.is_empty() {
+                stuck.extend(empty(&common_dir, found));
                 continue;
             }
+            // Let go, unless something came in just then.
             release(&trash);
-            if !has_entries(&trash) || !claim(&trash) {
+            if fresh(&stuck).is_empty() || !claim(&trash) {
                 break;
             }
         }
@@ -102,30 +126,38 @@ fn release(trash: &Path) {
     }
 }
 
-fn has_entries(trash: &Path) -> bool {
-    std::fs::read_dir(trash).is_ok_and(|mut d| d.next().is_some())
-}
-
-/// Deletes everything in `trash`, then `trash` itself once empty. Windows: by the `\\?\`
-/// form of its paths, the only one that names a file called `NUL` or `CON` and not the device
-/// (#449).
-pub(crate) fn empty(trash: &Path) {
-    let Ok(trash) = std::fs::canonicalize(trash) else {
-        return;
+/// What in `common_dir`'s trash git has let go of. Windows: by the `\\?\` form of its
+/// paths, the only one that names a file called `NUL` or `CON` and not the device (#449).
+fn deletable(common_dir: &Path) -> Vec<PathBuf> {
+    let Ok(trash) = std::fs::canonicalize(folder(common_dir)) else {
+        return Vec::new();
     };
     let Ok(entries) = std::fs::read_dir(&trash) else {
-        return;
+        return Vec::new();
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        delete_tree(&path);
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|path| !still_had(path, common_dir))
+        .collect()
+}
+
+/// Deletes `found` in `common_dir`'s trash, then the trash itself once empty: what of it is
+/// left.
+fn empty(common_dir: &Path, found: Vec<PathBuf>) -> Vec<PathBuf> {
+    for path in &found {
+        delete_tree(path);
         // What paths can't name, deeper than the system takes, the standard library deletes
         // folder by folder.
-        if std::fs::symlink_metadata(&path).is_ok() {
-            let _ = std::fs::remove_dir_all(&path);
+        if std::fs::symlink_metadata(path).is_ok() {
+            let _ = std::fs::remove_dir_all(path);
         }
     }
-    let _ = std::fs::remove_dir(&trash);
+    let _ = std::fs::remove_dir(folder(common_dir));
+    found
+        .into_iter()
+        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        .collect()
 }
 
 /// Deletes `root` and everything in it on [`THREADS`] threads, never following a link or a
@@ -285,7 +317,31 @@ mod tests {
         let moved = move_aside(&wt, &common).unwrap();
         assert!(!wt.exists() && moved.join("a/b/c").exists());
         assert!(moved.starts_with(folder(&common)));
-        empty(&folder(&common));
+        assert!(empty(&common, deletable(&common)).is_empty());
+        assert!(!folder(&common).exists());
+    }
+
+    /// A worktree moved aside that git still has may go back, so it stays; once git lets go
+    /// of it, it goes. That goes for what a quit or a crash left too.
+    #[test]
+    fn only_what_git_let_go_of_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let common = dir.path().join(".git");
+        let admin = common.join("worktrees").join("wt");
+        std::fs::create_dir_all(&admin).unwrap();
+        let wt = dir.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        // Relative, as `worktree.useRelativePaths` writes it: the id is all that's read.
+        std::fs::write(wt.join(".git"), "gitdir: ../.git/worktrees/wt\n").unwrap();
+        assert_eq!(admin_of(&wt), Some(wt.join("../.git/worktrees/wt")));
+        let moved = move_aside(&wt, &common).unwrap();
+        let other = folder(&common).join("not a worktree");
+        std::fs::create_dir(&other).unwrap();
+        assert_eq!(deletable(&common).len(), 1);
+        empty(&common, deletable(&common));
+        assert!(moved.exists() && !other.exists());
+        std::fs::remove_dir(&admin).unwrap();
+        empty(&common, deletable(&common));
         assert!(!folder(&common).exists());
     }
 }

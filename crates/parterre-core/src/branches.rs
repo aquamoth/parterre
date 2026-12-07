@@ -993,6 +993,9 @@ pub struct Warning {
     /// Something ran before it asked, such as the worktrees git didn't refuse: the repository
     /// is not what it was. Set by [`Branches::execute`].
     pub changed: bool,
+    /// What the user must see to from what ran before it asked: the programs killed to delete
+    /// the worktrees before it (#464). Set by [`Branches::execute`].
+    pub attention: Option<Attention>,
     pub commands: Vec<Vec<String>>,
     /// The HEAD the warning was about, or, for a force push, the remote branch's tip.
     pub(crate) head: Option<Oid>,
@@ -1282,6 +1285,7 @@ impl Branches {
         match self.execute_inner(&action, approval, cancel, &mut report) {
             Ok(Some(mut warning)) => {
                 warning.changed = !report.steps.is_empty();
+                warning.attention = report.attention.take();
                 Outcome::Warning(warning)
             }
             Ok(None) => Outcome::Done(report),
@@ -1499,6 +1503,7 @@ impl Branches {
                     deletions: Vec::new(),
                     head: catalog.head,
                     changed: false,
+                    attention: None,
                     commands,
                 }));
             }
@@ -1610,6 +1615,7 @@ impl Branches {
                 head: catalog.head,
                 repo: None,
                 changed: false,
+                attention: None,
                 commands: worktree_commands(&deletions, branches),
                 deletions,
                 commits,
@@ -1731,6 +1737,7 @@ impl Branches {
             head: after.head,
             repo: None,
             changed: false,
+            attention: None,
             commands: worktree_commands(&deletions, branches),
             commits: worktree_commits(&deletions, branches),
             deletions,
@@ -1749,6 +1756,10 @@ impl Branches {
         cancel: &CancelTree,
         report: &mut Report,
     ) -> Result<Removal, Error> {
+        // Nothing is moved, and no program killed, once cancelled.
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let moved = move_aside(catalog, wt, force, report);
         let removed = run(
             git,
@@ -1756,33 +1767,28 @@ impl Branches {
             cancel,
             report,
         );
-        let output = report.last_output();
-        let after = removed.and_then(|removed| Ok((removed, Catalog::load(&self.path)?)));
-        let registered = |after: &Catalog| {
-            after
-                .worktrees
-                .iter()
-                .any(|w| same_path_on_disk(&w.path, &wt.path))
-        };
-        if let Some(moved) = moved {
-            match &after {
-                Ok((_, after)) if !registered(after) => {
-                    trash::empty_in_background(&catalog.common_dir);
-                    return Ok(Removal::Gone);
-                }
-                // Git kept it, or what it did is unknown: the folder goes back.
-                _ => {
-                    if let Err(error) = trash::put_back(&moved, &wt.path) {
-                        return Err(Error::Failed(format!(
-                            "The worktree's folder couldn't be put back from {}: {error}",
-                            moved.display()
-                        )));
-                    }
-                }
+        if let Some(Moved { to, admin }) = moved {
+            // Git let go of it, whatever else it said: the worktree is gone.
+            if !admin.exists() {
+                trash::empty_in_background(&catalog.common_dir);
+                return Ok(Removal::Gone);
+            }
+            // Git kept it: the folder goes back, for what follows to say why.
+            if let Err(error) = trash::put_back(&to, &wt.path) {
+                return Err(Error::Failed(format!(
+                    "The worktree's folder couldn't be put back from {}: {error}",
+                    to.display()
+                )));
             }
         }
-        let (removed, after) = after?;
-        if !registered(&after) {
+        let removed = removed?;
+        let output = report.last_output();
+        let after = Catalog::load(&self.path)?;
+        let registered = after
+            .worktrees
+            .iter()
+            .any(|w| same_path_on_disk(&w.path, &wt.path));
+        if !registered {
             if wt.path.exists() {
                 let left = format!(
                     "The worktree is gone from git, but its folder was left behind: {}.",
@@ -1828,18 +1834,20 @@ impl Branches {
     }
 }
 
+/// A worktree's folder in the trash, and the administrative folder that is there for as long
+/// as git has the worktree.
+struct Moved {
+    to: PathBuf,
+    admin: PathBuf,
+}
+
 /// Moves `wt`'s folder into the trash, when git would delete it all the same: unless forced,
-/// only when `git status` finds nothing, as git checks before deleting a worktree; never one
-/// that is locked or has submodules, which git refuses or treats apart, nor one holding another
-/// worktree, which would go with it. Windows renames no
-/// folder something holds: the programs holding it are killed, and named in `report`. `None`
-/// when it stays, for git to delete in place.
-fn move_aside(
-    catalog: &Catalog,
-    wt: &Worktree,
-    force: bool,
-    report: &mut Report,
-) -> Option<PathBuf> {
+/// only when git's own checks before deleting a worktree pass, which it skips for a folder it
+/// finds gone. Never one that is locked or has submodules, which git refuses or treats apart,
+/// nor one holding another worktree, which would go with it. Windows renames no folder
+/// something holds: the programs holding it are killed, and named in `report`. `None` when
+/// it stays, for git to delete in place.
+fn move_aside(catalog: &Catalog, wt: &Worktree, force: bool, report: &mut Report) -> Option<Moved> {
     if wt.main || wt.locked.is_some() || wt.path.join(".gitmodules").exists() {
         return None;
     }
@@ -1848,14 +1856,18 @@ fn move_aside(
         return None;
     }
     let common_dir = &catalog.common_dir;
-    if !force {
-        let status = Git::new(&wt.path).run(&["status", "--porcelain", "--ignore-submodules=none"]);
-        if !status.is_ok_and(|s| s.is_empty()) {
-            return None;
-        }
+    // The trash keeps what git still has by this folder, named in the worktree's `.git`.
+    let id = trash::admin_of(&wt.path)?.file_name()?.to_owned();
+    let admin = common_dir.join("worktrees").join(id);
+    if !admin.is_dir() || (!force && git_would_refuse(&wt.path, &admin)) {
+        return None;
     }
+    let moved = |to| Moved {
+        to,
+        admin: admin.clone(),
+    };
     match trash::move_aside(&wt.path, common_dir) {
-        Ok(moved) => return Some(moved),
+        Ok(to) => return Some(moved(to)),
         Err(error) if !held(&error) => return None,
         Err(_) => {}
     }
@@ -1864,7 +1876,29 @@ fn move_aside(
         return None;
     }
     note_killed(report, &wt.name(), &killed);
-    trash::move_aside(&wt.path, common_dir).ok()
+    trash::move_aside(&wt.path, common_dir).ok().map(moved)
+}
+
+/// Whether `git worktree remove` without `--force` refuses the worktree in `folder`: for a
+/// change or an untracked file, or a submodule, checked out or with its repository in the
+/// worktree's `admin` folder.
+fn git_would_refuse(folder: &Path, admin: &Path) -> bool {
+    if admin.join("modules").exists() {
+        return true;
+    }
+    let git = Git::new(folder);
+    let status = git.run(&["status", "--porcelain", "--ignore-submodules=none"]);
+    if !status.is_ok_and(|s| s.is_empty()) {
+        return true;
+    }
+    let Ok(index) = git.run(&["ls-files", "--stage", "-z"]) else {
+        return true;
+    };
+    index
+        .split('\0')
+        .filter_map(|entry| entry.strip_prefix("160000 "))
+        .filter_map(|entry| entry.split_once('\t'))
+        .any(|(_, path)| folder.join(path).join(".git").exists())
 }
 
 /// Whether a rename failed for something holding the folder: Windows' access denied, or a
@@ -1896,7 +1930,7 @@ fn note_killed(report: &mut Report, name: &str, killed: &[Killed]) {
         }
         None => {
             report.attention = Some(Attention {
-                title: "Killed what held files open".into(),
+                title: "Killed".into(),
                 message: line,
             })
         }
@@ -1937,6 +1971,7 @@ fn branch_warning(
         deletions,
         repo: Some(repo),
         changed: false,
+        attention: None,
         commands: vec![force],
         head,
     }))

@@ -452,7 +452,21 @@ fn a_worktree_is_moved_aside_and_its_files_deleted_after() {
     let action = deletion(&r, "big");
     let confirm = warning(execute(&r, action.clone(), None));
     assert!(confirm.is_confirmation());
+    // Linux tells where a file still open now is: in the trash, moved there and not deleted in
+    // place. Elsewhere one open would keep the folder where it is.
+    #[cfg(target_os = "linux")]
+    let open = std::fs::File::open(path.join("file")).unwrap();
     let report = done(execute(&r, action, Some(&confirm)));
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let at = std::fs::read_link(format!("/proc/self/fd/{}", open.as_raw_fd())).unwrap();
+        assert!(
+            at.to_string_lossy().contains("parterre-trash"),
+            "{}",
+            at.display()
+        );
+    }
     assert!(!path.exists() && !registered(&r, "big"));
     let removed = report
         .steps
@@ -465,6 +479,43 @@ fn a_worktree_is_moved_aside_and_its_files_deleted_after() {
     assert!(removed.success, "{}", removed.output);
     assert!(report.attention.is_none());
     assert!(trash_emptied(&r), "the trash is emptied");
+}
+
+/// A repository checked in as a gitlink, with no `.gitmodules`, is a submodule to git, which
+/// refuses to delete it without `--force`. Moved aside, git wouldn't know: it stays.
+#[test]
+fn a_repository_inside_without_gitmodules_is_left_to_git() {
+    let (r, others, _) = repository();
+    let path = worktree(&r, others.path(), "w", &["-b", "w"]);
+    let nested = TestRepo::new();
+    nested.git(&["commit", "-q", "--allow-empty", "-m", "nested"]);
+    let inside = path.join("nested");
+    std::fs::rename(nested.path(), &inside).unwrap();
+    git_in(&path, &["add", "nested"]);
+    git_in(&path, &["commit", "-qm", "a gitlink"]);
+    let action = deletion(&r, "w");
+    let confirm = warning(execute(&r, action.clone(), None));
+    assert!(
+        confirm.is_confirmation(),
+        "{:?}",
+        confirm.deletions[0].files
+    );
+    match execute(&r, action, Some(&confirm)) {
+        Outcome::Warning(again) => assert!(again.deletions[0].refusal.is_some()),
+        other => panic!("{other:?}"),
+    }
+    assert!(inside.join(".git").exists() && registered(&r, "w"));
+}
+
+/// What a quit left in the trash goes when the repository is opened.
+#[test]
+fn the_trash_a_quit_left_is_emptied_when_the_repository_is_opened() {
+    let (r, _others, _) = repository();
+    let left = r.path().join(".git/parterre-trash/gone-1-2/sub");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::write(left.join("file"), "x").unwrap();
+    parterre_core::trash::empty_left_over(r.path());
+    assert!(trash_emptied(&r));
 }
 
 /// What changed after the confirmation is asked about, and the folder stays where it is.
@@ -491,13 +542,19 @@ fn a_program_in_the_worktree_is_killed_and_named() {
     let action = deletion(&r, "busy");
     let confirm = warning(execute(&r, action.clone(), None));
     let mut shell = std::process::Command::new("cmd")
-        .args(["/d", "/c", "pause"])
+        .args(["/d", "/c", "echo ready& pause"])
         .current_dir(&path)
         .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    let mut ready = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(shell.stdout.as_mut().unwrap()),
+        &mut ready,
+    )
+    .unwrap();
+    assert_eq!(ready.trim(), "ready");
     let report = done(execute(&r, action, Some(&confirm)));
     let status = shell.wait().unwrap();
     assert!(!status.success(), "killed");

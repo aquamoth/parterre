@@ -58,10 +58,12 @@ fn inside(path: &str, folder: &str) -> bool {
 #[cfg(windows)]
 #[allow(unsafe_code, clippy::upper_case_acronyms)]
 mod windows {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle as _;
     use std::path::Path;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::time::Duration;
 
     use super::{Killed, inside};
 
@@ -145,6 +147,7 @@ mod windows {
         fn GetFinalPathNameByHandleW(file: HANDLE, path: *mut u16, len: u32, flags: u32) -> u32;
         fn TerminateProcess(process: HANDLE, exit_code: u32) -> i32;
         fn WaitForSingleObject(handle: HANDLE, milliseconds: u32) -> u32;
+        fn ProcessIdToSessionId(process_id: u32, session_id: *mut u32) -> i32;
     }
 
     #[link(name = "ntdll")]
@@ -162,32 +165,90 @@ mod windows {
         String::from_utf16_lossy(&wide[..len])
     }
 
+    /// A process opened to be killed, held from when it is found: its id may be another's
+    /// once it's gone.
+    struct Process(HANDLE);
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            // SAFETY: opened by `open`, closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    fn open(id: u32, access: u32) -> Option<Process> {
+        // SAFETY: opening a process by id; a null handle is checked.
+        let handle = unsafe { OpenProcess(access, 0, id) };
+        (!handle.is_null()).then_some(Process(handle))
+    }
+
     pub fn kill(folder: &Path) -> Vec<Killed> {
-        let folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_owned());
-        let folder = folder.to_string_lossy().into_owned();
+        let given = folder.to_string_lossy().into_owned();
+        let canonical = std::fs::canonicalize(folder)
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| given.clone());
+        // A drive's root would take in every program with a file open on it.
+        if folder.components().count() < 3 {
+            return Vec::new();
+        }
+        let mut drives = HashMap::new();
+        let is_inside = |path: &str, drives: &mut HashMap<String, String>| {
+            inside(path, &given)
+                || inside(path, &canonical)
+                || inside(&on_its_volume(path, drives), &canonical)
+        };
         // SAFETY: no arguments.
         let me = unsafe { GetCurrentProcessId() };
         let names = processes();
-        let mut holding: HashSet<u32> = names
-            .keys()
-            .copied()
-            .filter(|&id| id != me && modules_inside(id, &folder))
-            .collect();
-        holding.extend(handles_inside(&folder, me));
+        let wanted = |id: u32| {
+            let name = names.get(&id).map_or("", String::as_str);
+            // Itself; the desktop's shell, whose windows let go of a folder being deleted
+            // anyway; the system's own; and services, which aren't the user's to kill.
+            id != me && id > 4 && !name.eq_ignore_ascii_case("explorer.exe") && !service(id)
+        };
+        let mut holding: HashMap<u32, Process> = HashMap::new();
+        for &id in names.keys().filter(|&&id| wanted(id)) {
+            if modules_inside(id, |p| is_inside(p, &mut drives))
+                && let Some(process) = open(id, PROCESS_TERMINATE | SYNCHRONIZE)
+            {
+                holding.insert(id, process);
+            }
+        }
+        for (id, process) in handles_inside(&canonical, me, &wanted) {
+            holding.entry(id).or_insert(process);
+        }
         let mut killed: Vec<Killed> = holding
             .into_iter()
-            .filter(|id| *id > 4)
-            .filter_map(|id| {
-                let name = names.get(&id).cloned().unwrap_or_default();
-                // The desktop's shell: its windows let go of a folder being deleted anyway.
-                if name.eq_ignore_ascii_case("explorer.exe") {
-                    return None;
-                }
-                terminate(id).then_some(Killed { name, id })
+            .filter(|(_, process)| terminate(process))
+            .map(|(id, _)| Killed {
+                name: names.get(&id).cloned().unwrap_or_default(),
+                id,
             })
             .collect();
         killed.sort_by_key(|k| k.id);
         killed
+    }
+
+    /// Whether process `id` is a service's, in session 0.
+    fn service(id: u32) -> bool {
+        let mut session = u32::MAX;
+        // SAFETY: `session` is written once.
+        unsafe { ProcessIdToSessionId(id, &mut session) != 0 && session == 0 }
+    }
+
+    /// `path` with a `subst` drive's letter replaced by the folder it stands for, as a module
+    /// loaded by it is named: what the folder is canonically.
+    fn on_its_volume(path: &str, drives: &mut HashMap<String, String>) -> String {
+        let bare = path.strip_prefix(r"\\?\").unwrap_or(path);
+        let Some(drive) = bare.get(..2).filter(|d| d.ends_with(':')) else {
+            return path.to_owned();
+        };
+        let root = drives.entry(drive.to_ascii_uppercase()).or_insert_with(|| {
+            std::fs::canonicalize(format!(r"{drive}\"))
+                .map(|r| r.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| format!(r"{drive}\"))
+        });
+        format!("{}{}", root.trim_end_matches('\\'), &bare[2..])
     }
 
     /// Every process's id, with its executable's name.
@@ -215,7 +276,7 @@ mod windows {
 
     /// Whether process `id` runs an executable, or has a `.dll` or `.node` loaded, from inside
     /// `folder`. False for a process it may not look into.
-    fn modules_inside(id: u32, folder: &str) -> bool {
+    fn modules_inside(id: u32, mut inside: impl FnMut(&str) -> bool) -> bool {
         // SAFETY: a snapshot of one process's modules, closed below.
         let snapshot =
             unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, id) };
@@ -229,7 +290,7 @@ mod windows {
         // SAFETY: `entry` is the size it says.
         let mut more = unsafe { Module32FirstW(snapshot, &mut entry) } != 0;
         while more && !found {
-            found = inside(&text(&entry.exe_path), folder);
+            found = inside(&text(&entry.exe_path));
             // SAFETY: as above.
             more = unsafe { Module32NextW(snapshot, &mut entry) } != 0;
         }
@@ -238,14 +299,20 @@ mod windows {
         found
     }
 
-    /// The processes with a file or folder inside `folder` open, its current folder among them.
-    fn handles_inside(folder: &str, me: u32) -> HashSet<u32> {
-        let mut found = HashSet::new();
-        let Some(table) = handle_table() else {
+    /// The processes with a file or folder inside `folder` open, its current folder among them,
+    /// opened to be killed.
+    fn handles_inside(
+        folder: &str,
+        me: u32,
+        wanted: &dyn Fn(u32) -> bool,
+    ) -> HashMap<u32, Process> {
+        let mut found = HashMap::new();
+        // A file handle of this process's own, open when the table is read, tells which
+        // object type files are.
+        let Ok(probe) = std::fs::File::open(std::env::current_exe().unwrap_or_default()) else {
             return found;
         };
-        // A file handle of this process's own tells which object type files are.
-        let Ok(probe) = std::fs::File::open(std::env::current_exe().unwrap_or_default()) else {
+        let Some(table) = handle_table() else {
             return found;
         };
         let probe = probe.as_raw_handle() as usize;
@@ -256,63 +323,107 @@ mod windows {
         else {
             return found;
         };
-        let mut processes: HashMap<usize, HANDLE> = HashMap::new();
+        let access = PROCESS_DUP_HANDLE | PROCESS_TERMINATE | SYNCHRONIZE;
+        let mut processes: HashMap<u32, Option<Process>> = HashMap::new();
+        let mut namer = Namer::start();
         for entry in table.iter().filter(|h| h.object_type_index == file_type) {
-            let id = entry.process_id;
-            if id == me as usize || found.contains(&(id as u32)) {
+            let id = entry.process_id as u32;
+            if found.contains_key(&id) || !wanted(id) {
                 continue;
             }
-            let process = *processes.entry(id).or_insert_with(|| {
-                // SAFETY: opening a process by id; a null handle is checked below.
-                unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, id as u32) }
-            });
-            if process.is_null() {
+            let Some(process) = processes.entry(id).or_insert_with(|| open(id, access)) else {
                 continue;
+            };
+            if namer
+                .name(process, entry.handle)
+                .is_some_and(|p| inside(&p, folder))
+                && let Some(process) = processes.remove(&id).flatten()
+            {
+                found.insert(id, process);
             }
-            if open_path(process, entry.handle).is_some_and(|p| inside(&p, folder)) {
-                found.insert(id as u32);
-            }
-        }
-        for process in processes.into_values().filter(|p| !p.is_null()) {
-            // SAFETY: opened above, closed once.
-            unsafe { CloseHandle(process) };
         }
         found
     }
 
-    /// The path of a disk file or folder that `process` holds as `handle`. Pipes and the like
-    /// are passed over before their name is asked, which may never answer for them.
-    fn open_path(process: HANDLE, handle: usize) -> Option<String> {
-        let mut copy: HANDLE = std::ptr::null_mut();
-        // SAFETY: copies a handle of another process into this one, closed below.
-        let duplicated = unsafe {
-            DuplicateHandle(
-                process,
-                handle as HANDLE,
-                GetCurrentProcess(),
-                &mut copy,
-                0,
-                0,
-                DUPLICATE_SAME_ACCESS,
-            )
-        };
-        if duplicated == 0 {
-            return None;
+    /// Names handles on a thread of its own: the name of a file another program is in the
+    /// middle of a synchronous call on waits for that call, which may never end. One that
+    /// takes too long is left to it, and the next named on a new thread.
+    struct Namer {
+        send: Sender<usize>,
+        names: Receiver<Option<String>>,
+    }
+
+    impl Namer {
+        fn start() -> Namer {
+            let (send, handles) = mpsc::channel::<usize>();
+            let (named, names) = mpsc::channel();
+            std::thread::spawn(move || {
+                for copy in handles {
+                    if named.send(disk_path(copy as HANDLE)).is_err() {
+                        break;
+                    }
+                }
+            });
+            Namer { send, names }
         }
-        let mut path = None;
-        // SAFETY: `copy` is a handle of this process.
-        if unsafe { GetFileType(copy) } == FILE_TYPE_DISK {
-            let mut buffer = vec![0u16; 1024];
-            // SAFETY: `buffer` holds as many characters as said.
-            let len = unsafe {
-                GetFinalPathNameByHandleW(copy, buffer.as_mut_ptr(), buffer.len() as u32, 0)
-            } as usize;
-            if len > 0 && len < buffer.len() {
-                path = Some(String::from_utf16_lossy(&buffer[..len]));
+
+        /// The path of the disk file or folder that `process` holds as `handle`.
+        fn name(&mut self, process: &Process, handle: usize) -> Option<String> {
+            let mut copy: HANDLE = std::ptr::null_mut();
+            // SAFETY: copies a handle of another process into this one, closed by the namer.
+            let duplicated = unsafe {
+                DuplicateHandle(
+                    process.0,
+                    handle as HANDLE,
+                    GetCurrentProcess(),
+                    &mut copy,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            if duplicated == 0 {
+                return None;
+            }
+            if self.send.send(copy as usize).is_err() {
+                *self = Namer::start();
+                return None;
+            }
+            match self.names.recv_timeout(Duration::from_millis(200)) {
+                Ok(path) => path,
+                Err(_) => {
+                    *self = Namer::start();
+                    None
+                }
             }
         }
-        // SAFETY: duplicated above, closed once.
-        unsafe { CloseHandle(copy) };
+    }
+
+    /// The path of the file or folder `file` is, when it is one on a disk; closes it.
+    fn disk_path(file: HANDLE) -> Option<String> {
+        let mut path = None;
+        // SAFETY: `file` is a handle of this process.
+        if unsafe { GetFileType(file) } == FILE_TYPE_DISK {
+            let mut buffer = vec![0u16; 1024];
+            loop {
+                // SAFETY: `buffer` holds as many characters as said.
+                let len = unsafe {
+                    GetFinalPathNameByHandleW(file, buffer.as_mut_ptr(), buffer.len() as u32, 0)
+                } as usize;
+                if len == 0 {
+                    break;
+                }
+                // Too short: `len` is what it needs.
+                if len >= buffer.len() {
+                    buffer = vec![0u16; len + 1];
+                    continue;
+                }
+                path = Some(String::from_utf16_lossy(&buffer[..len]));
+                break;
+            }
+        }
+        // SAFETY: duplicated for this, closed once.
+        unsafe { CloseHandle(file) };
         path
     }
 
@@ -360,21 +471,14 @@ mod windows {
         None
     }
 
-    /// Kills process `id` and waits a little for it to go: whether it was killed.
-    fn terminate(id: u32) -> bool {
-        // SAFETY: opening a process by id; a null handle is checked below.
-        let process = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, id) };
-        if process.is_null() {
-            return false;
-        }
-        // SAFETY: `process` was opened above with the access both calls need.
-        let killed = unsafe { TerminateProcess(process, 1) } != 0;
+    /// Kills `process` and waits a little for it to go: whether it was killed.
+    fn terminate(process: &Process) -> bool {
+        // SAFETY: `process` was opened with the access both calls need.
+        let killed = unsafe { TerminateProcess(process.0, 1) } != 0;
         if killed {
             // SAFETY: as above.
-            unsafe { WaitForSingleObject(process, 5000) };
+            unsafe { WaitForSingleObject(process.0, 5000) };
         }
-        // SAFETY: opened above, closed once.
-        unsafe { CloseHandle(process) };
         killed
     }
 }

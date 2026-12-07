@@ -1795,6 +1795,23 @@ impl Tool {
             });
             return;
         }
+        // Done before it asked, and to be seen to all the same.
+        if let Outcome::Warning(Warning {
+            attention: Some(a), ..
+        }) = &outcome
+        {
+            let (title, message) = (a.title.clone(), a.message.clone());
+            self.notice(
+                ctx,
+                job.path.clone(),
+                title,
+                Report::default(),
+                Some(message),
+            );
+            if let Some(n) = self.notices.last_mut() {
+                n.attention = true;
+            }
+        }
         match outcome {
             Outcome::Warning(warning) if here => {
                 let pull_request_check = match &warning.action {

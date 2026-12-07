@@ -416,6 +416,7 @@ pub(crate) fn push(
                 deletions: Vec::new(),
                 repo: Some(Arc::new(git.load()?)),
                 changed: false,
+                attention: None,
                 commands: vec![push_command(catalog, push, force)],
                 head: theirs,
             }));
@@ -484,6 +485,7 @@ pub(crate) fn delete_remote_branches(
             deletions,
             repo: Some(Arc::new(git.load()?)),
             changed: false,
+            attention: None,
             commands: branches.iter().map(delete_remote_command).collect(),
             head: None,
         }));
