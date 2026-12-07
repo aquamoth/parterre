@@ -369,10 +369,6 @@ impl ParterreApp {
                     crate::usage::action(crate::usage::Action::MarkForComparison);
                 }
                 self.marked = oid.map(|oid| (oid, self.commit_label(oid)));
-                self.status = Some(match &self.marked {
-                    Some((_, name)) => super::Note::Info(format!("Marked {name} for comparison")),
-                    None => super::Note::Info("Mark cleared".to_owned()),
-                });
             }
             CompareRequest::Compare(first, second) => self.compare(first, second),
             CompareRequest::WorkingTree(commit) => {
@@ -402,7 +398,7 @@ impl ParterreApp {
         };
         let (Some(a), Some(b)) = (repo.lookup(&first), repo.lookup(&second)) else {
             let gone = "That commit is no longer in the repository";
-            self.status = Some(super::Note::Error(gone.into()));
+            self.toast_error("Compare", gone);
             return;
         };
         let since = self.settings.compare_window.since_ancestor;

@@ -10,6 +10,7 @@ use super::git_menu::is_pull;
 use super::menu_bar::{Command, Entry, Item, Submenu, Why, case, case_with};
 use super::{Opener, ParterreApp};
 use crate::keys::{self, Platform};
+use crate::scene::Scene;
 
 impl ParterreApp {
     pub(super) fn canvas_menu(&self) -> Vec<Entry> {
@@ -121,22 +122,7 @@ impl ParterreApp {
             return Submenu::new(case(p, "Actions"), entries);
         };
         let n = &scene.graph.nodes[node];
-        // With worktrees hidden, the open one is still at HEAD.
-        let worktrees: Vec<&Worktree> = if self.settings.graph.show_worktrees {
-            scene
-                .worktrees_on(node)
-                .into_iter()
-                .map(|k| &scene.repo.worktrees[k])
-                .collect()
-        } else {
-            scene
-                .repo
-                .worktrees
-                .iter()
-                .filter(|w| w.open && n.is_head)
-                .collect()
-        };
-        let worktrees: Vec<&Worktree> = worktrees.into_iter().filter(|w| !w.missing).collect();
+        let worktrees = worktrees_of(scene, node, self.settings.graph.show_worktrees);
         let each = |label: &str, command: &dyn Fn(&Worktree) -> Command| -> Option<Entry> {
             match worktrees.as_slice() {
                 [] => None,
@@ -255,6 +241,27 @@ impl ParterreApp {
         entries.push(Item::new(case(p, "Centre view here"), Command::CentreOn(node)).into());
         entries
     }
+}
+
+/// The worktrees on `node` whose folder is there. With worktrees hidden, the open one is still
+/// at HEAD.
+pub(super) fn worktrees_of(scene: &Scene, node: usize, worktrees_shown: bool) -> Vec<&Worktree> {
+    let worktrees: Vec<&Worktree> = if worktrees_shown {
+        scene
+            .worktrees_on(node)
+            .into_iter()
+            .map(|k| &scene.repo.worktrees[k])
+            .collect()
+    } else {
+        let head = scene.graph.nodes[node].is_head;
+        scene
+            .repo
+            .worktrees
+            .iter()
+            .filter(|w| w.open && head)
+            .collect()
+    };
+    worktrees.into_iter().filter(|w| !w.missing).collect()
 }
 
 /// A greyed-out item goes, unless only a running git operation holds it up; a submenu keeps

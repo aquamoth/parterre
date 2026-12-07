@@ -34,6 +34,8 @@ crates/parterre-core   GUI-free; everything testable lives here
                        plus the blame's own commits and the working tree, with which rows
                        own lines and are in the snapshot, and their graph column
   text.rs              URLs in commit messages, paths cut at the start, thousands separators
+  disk_usage.rs        a worktree's size on disk, without the worktrees nested in it, and
+                       sizes as KB, MB and GB (#438)
   text_size.rs         the text size's steps, and Ctrl+wheel and pinch turned into steps
   revgraph.rs          reduce the commit DAG to a revision graph (TortoiseGit's rules)
   upstream.rs          local branches against their upstreams: ahead, behind, lost to a force
@@ -126,7 +128,9 @@ crates/parterre        the binary (eframe/egui)
   self_update.rs       *Update now* (#431): the download on a thread, then, on the next click,
                        msiexec, the archive's binary swapped in, or the disk image's app, and
                        the restart
-  app.rs               canvas interaction, search, status bar, windows, opening folders
+  app.rs               canvas interaction, search, status bar, windows, opening folders;
+                       what fails or is done outside git operations goes to branches.rs's
+                       notifications
     toolbar.rs         the toolbar and its popovers
     menu_bar.rs        the menu bar (#339): the menus as a tree of entries built from the
                        app's state each frame, in each platform's case
@@ -144,6 +148,8 @@ crates/parterre        the binary (eframe/egui)
                        Settings › Privacy shows them
     settings_window.rs the settings: pages of rows, applied as you change them
     auto_reload.rs     a worker thread that reloads when the refs change
+    worktree_sizes.rs  the selected worktrees' size on disk, measured in turn on one worker
+                       thread, once until the next reload cancels it (#438)
     pull_requests.rs   loads open pull requests on a worker thread while they are shown, cached
                        per repository, with back-off
     merged.rs          which gone branches were squash- or rebase-merged, asked of git and
