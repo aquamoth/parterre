@@ -122,6 +122,7 @@ fn start(program: &Path, common_dir: &Path) -> io::Result<()> {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
         let detached = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+        std_handles_kept();
         // A job that allows no breakaway refuses the flag: then it stays in it.
         command()
             .creation_flags(detached | CREATE_BREAKAWAY_FROM_JOB)
@@ -134,6 +135,34 @@ fn start(program: &Path, common_dir: &Path) -> io::Result<()> {
     let mut child = child;
     std::thread::spawn(move || child.wait());
     Ok(())
+}
+
+/// Keeps this process's standard handles from the programs it starts: Windows hands a child
+/// every handle that may be inherited, and a pipe parterre's output goes to, a script's say,
+/// would stay open until the emptier ends, and the script wait for it. Each child that is
+/// to have one is handed a copy of its own.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn std_handles_kept() {
+    type Handle = *mut std::ffi::c_void;
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    const HANDLE_FLAG_INHERIT: u32 = 0x1;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> Handle;
+        fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
+    }
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: plain values in; a handle that is none or invalid fails harmlessly.
+        unsafe {
+            let handle = GetStdHandle(which);
+            if !handle.is_null() && handle as isize != -1 {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
 }
 
 /// Empties the trash of the repository at `dir`, of what a quit or a crash left there, in the
