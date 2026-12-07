@@ -591,12 +591,13 @@ fn a_program_in_the_worktree_is_named_in_the_question_then_killed() {
     assert!(trash_emptied(&r), "the trash is emptied");
 }
 
-/// A program writing a file in the worktree isn't looked at for the question: a look holds the
-/// file a moment, and a file written is renamed as soon as it's closed, as git's objects are.
-/// The deletion kills it all the same, and says so (#465).
+/// A program with only a file open in the worktree isn't looked for by the question: a look
+/// holds a copy of its handle a moment, and a file closed meanwhile isn't renamed until the copy
+/// is, as git renames each object it writes. The deletion kills it all the same, and says so
+/// (#465).
 #[cfg(windows)]
 #[test]
-fn a_program_writing_in_the_worktree_is_killed_but_not_named_in_the_question() {
+fn a_program_with_a_file_open_in_the_worktree_is_killed_but_not_named_in_the_question() {
     let (r, others, _) = repository();
     let path = worktree(&r, others.path(), "writing", &["-b", "writing"]);
     let action = deletion(&r, "writing");
