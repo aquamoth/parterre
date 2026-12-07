@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use common::{TestRepo, done, execute, failed, git_fails, git_in, oid, read_text, rev, warning};
 use parterre_core::Oid;
 use parterre_core::branches::{
-    Action, AddWorktree, Branches, Catalog, Checkout, GitOperation, Outcome, Warning,
+    Action, AddWorktree, At, Branches, Catalog, Checkout, GitOperation, Outcome, Progress, Warning,
 };
 
 /// A repository with one file committed, and a folder outside it for worktrees.
@@ -908,6 +908,55 @@ fn several_worktrees_are_asked_about_once_each_with_its_own_loss() {
         r.git(&["branch", "--list", "clean", "dirty"]),
         "clean\n  dirty"
     );
+}
+
+/// A group shows which of it is going (#456): nothing while asking, then each in turn.
+#[test]
+fn a_group_says_which_worktree_it_is_deleting() {
+    let (r, others, _) = repository();
+    // Branches named apart from their folders: the folder is what it names.
+    for name in ["a", "b", "c"] {
+        worktree(&r, others.path(), name, &["-b", &format!("topic-{name}")]);
+    }
+    let action = deletions(&r, &["a", "b", "c"]);
+    let progress = Progress::default();
+    let branches = Branches::new(r.path()).with_progress(progress.clone());
+    let cancel = Default::default();
+    let confirm = warning(branches.execute(action.clone(), None, &cancel));
+    assert_eq!(progress.get(), None, "asking deletes nothing");
+    done(branches.execute(action, Some(&confirm), &cancel));
+    let at = |n, name: &str| At {
+        n,
+        of: 3,
+        name: name.to_owned(),
+    };
+    assert_eq!(progress.get(), Some(at(3, "c")));
+}
+
+/// A failure stops the group where it is, and the position says where (#456).
+#[cfg(unix)]
+#[test]
+fn a_group_that_fails_partway_says_where_it_stopped() {
+    let (r, others, _) = repository();
+    // Branches named apart from their folders: the folder is what it names.
+    for name in ["a", "b", "c"] {
+        worktree(&r, others.path(), name, &["-b", &format!("topic-{name}")]);
+    }
+    let sub = others.path().join("b").join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("kept"), "x").unwrap();
+    let action = deletions(&r, &["a", "b", "c"]);
+    let progress = Progress::default();
+    let branches = Branches::new(r.path()).with_progress(progress.clone());
+    let cancel = Default::default();
+    let approval = warning(branches.execute(action.clone(), None, &cancel));
+    let Some(_read_only) = ReadOnly::make(&sub) else {
+        return;
+    };
+    failed(branches.execute(action, Some(&approval), &cancel));
+    let at = progress.get().expect("it started");
+    assert_eq!((at.n, at.of, at.name.as_str()), (2, 3, "b"));
+    assert!(others.path().join("c").exists(), "the rest is left");
 }
 
 #[test]

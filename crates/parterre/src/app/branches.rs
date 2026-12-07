@@ -10,8 +10,8 @@ use std::time::Duration;
 use eframe::egui::{self, Color32, Id, Response, RichText, Ui, ViewportId, vec2};
 use parterre_core::banner::BannerTimer;
 use parterre_core::branches::{
-    Action, AddWorktree, BranchTip, Branches, Catalog, Checkout, Create, CreateDraft, Deletion,
-    Outcome, Report, Stuck, Warning, Worktree, command_text,
+    Action, AddWorktree, At, BranchTip, Branches, Catalog, Checkout, Create, CreateDraft, Deletion,
+    Outcome, Progress, Report, Stuck, Warning, Worktree, command_text,
 };
 use parterre_core::file_diff::FileDiffSpec;
 use parterre_core::merged::MergedBranches;
@@ -1433,6 +1433,21 @@ pub struct Asked {
     pub show_in_log: Option<Oid>,
 }
 
+/// The width a button with `text` takes in a row, with the space before it.
+fn button_width(ui: &Ui, text: &str) -> f32 {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        egui::TextStyle::Button.resolve(ui.style()),
+        Color32::PLACEHOLDER,
+    );
+    galley.size().x + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x
+}
+
+/// Where a group's operation is: `3/12 · <folder>`.
+fn progress_text(at: &At) -> String {
+    format!("{}/{} · {}", at.n, at.of, at.name)
+}
+
 #[derive(Debug)]
 struct Job {
     path: PathBuf,
@@ -1445,6 +1460,8 @@ struct Job {
     /// Where a reverted branch was, for the log to follow it to the new commit.
     revert_from: Option<Oid>,
     live: Option<Live>,
+    /// Which worktree of a group is being deleted.
+    progress: Option<Progress>,
 }
 
 /// A revert done: the log follows the branch from `from` to the new commit `to`, which is all
@@ -2052,9 +2069,15 @@ impl Tool {
             _ => None,
         };
         let live = action.is_network().then(Live::default);
+        // One worktree is named by the label already.
+        let progress = matches!(&action, Action::DeleteWorktrees { paths, .. } if paths.len() > 1)
+            .then(Progress::default);
         let mut branches = Branches::new(path.clone());
         if let Some(live) = &live {
             branches = branches.with_live(live.clone());
+        }
+        if let Some(progress) = &progress {
+            branches = branches.with_progress(progress.clone());
         }
         let worker_cancel = cancel.clone();
         let rx = worker::spawn(ctx, move || {
@@ -2070,6 +2093,7 @@ impl Tool {
             cloned: None,
             revert_from,
             live,
+            progress,
         })
     }
 
@@ -2479,7 +2503,16 @@ impl Tool {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(&job.label);
+                            // A long folder name is cut, whole on hover, so *Cancel* stays in
+                            // the notification.
+                            let room = ui.available_width() - button_width(ui, "Cancel");
+                            ui.scope(|ui| {
+                                ui.set_max_width(room.max(0.0));
+                                ui.add(egui::Label::new(&job.label).truncate());
+                                if let Some(at) = job.progress.as_ref().and_then(Progress::get) {
+                                    ui.add(egui::Label::new(progress_text(&at)).truncate());
+                                }
+                            });
                             if ui.button("Cancel").clicked() {
                                 job.cancel.cancel();
                             }
@@ -3460,6 +3493,137 @@ mod tests {
             h.shows("Delete 2 local branches") && !h.shows("Cancel")
         });
         assert!(!h.shows("Delete anyway"));
+    }
+
+    /// A group being deleted says which of it is going, next to its label and *Cancel* (#456).
+    #[test]
+    fn deleting_a_group_shows_which_worktree_it_is_at() {
+        use parterre_core::branches::{At, Progress};
+        let mut h = Harness::new(branches());
+        let progress = Progress::default();
+        let (_running, rx) = std::sync::mpsc::channel();
+        h.tool.job = Some(super::Job {
+            path: h.path().to_owned(),
+            label: "Delete 7 worktrees".into(),
+            opener: egui::ViewportId::ROOT,
+            cancel: Default::default(),
+            rx,
+            go_to: None,
+            cloned: None,
+            revert_from: None,
+            live: None,
+            progress: Some(progress.clone()),
+        });
+        // An area is sized in its first frame and shown from the next.
+        h.frame();
+        h.frame();
+        assert!(h.shows("Delete 7 worktrees") && h.shows("Cancel"));
+        assert!(
+            !h.shows_part("/7"),
+            "nothing before the first: {:?}",
+            h.texts
+        );
+        progress.set(At {
+            n: 3,
+            of: 7,
+            name: "feature-x".into(),
+        });
+        h.frame();
+        h.frame();
+        assert!(h.shows("3/7 · feature-x"), "{:?}", h.texts);
+        let (label, at) = (h.at("Delete 7 worktrees"), h.at("3/7 · feature-x"));
+        assert!((label.y - at.y).abs() < 4.0 && at.x > label.x, "one row");
+    }
+
+    /// A long folder name is cut to fit, so the notification and *Cancel* stay in the window.
+    #[test]
+    fn a_long_folder_name_keeps_cancel_in_the_notification() {
+        use parterre_core::branches::{At, Progress};
+        let mut h = Harness::new(branches());
+        let progress = Progress::default();
+        progress.set(At {
+            n: 2,
+            of: 3,
+            name: "a-very-long-folder-name-".repeat(8),
+        });
+        let (_running, rx) = std::sync::mpsc::channel();
+        h.tool.job = Some(super::Job {
+            path: h.path().to_owned(),
+            label: "Delete 3 worktrees".into(),
+            opener: egui::ViewportId::ROOT,
+            cancel: Default::default(),
+            rx,
+            go_to: None,
+            cloned: None,
+            revert_from: None,
+            live: None,
+            progress: Some(progress),
+        });
+        for _ in 0..3 {
+            h.frame();
+        }
+        let rect = |text: &str| {
+            h.texts
+                .iter()
+                .find(|(t, _)| t == text)
+                .unwrap_or_else(|| panic!("no {text:?}: {:?}", h.texts))
+                .1
+        };
+        let (label, cancel) = (rect("Delete 3 worktrees"), rect("Cancel"));
+        // The window is 1600 wide; the notifications are at most 360, 16 from its edge.
+        assert!(label.left() > 1600.0 - 16.0 - 360.0, "{label:?}");
+        assert!(cancel.right() <= 1600.0 - 16.0, "{cancel:?}");
+        assert!(
+            (label.center().y - cancel.center().y).abs() < 4.0,
+            "one row"
+        );
+    }
+
+    /// The tool counts a group it deletes, from its first worktree to its last, by folder; one
+    /// worktree, named by the label, isn't counted.
+    #[test]
+    fn deleting_from_the_tool_counts_a_group_and_not_one() {
+        use parterre_core::branches::{At, Branches, Outcome};
+        let dir = branches();
+        let others = tempfile::tempdir().unwrap();
+        let folder = |name: &str| others.path().join(name);
+        for (name, branch) in [("first", "one"), ("second", "two")] {
+            let path = folder(name).to_string_lossy().into_owned();
+            git(dir.path(), &["worktree", "add", "-q", &path, branch]);
+        }
+        let mut h = Harness::new(dir);
+        let (ctx, path) = (h.ctx.clone(), h.path().to_owned());
+        let action = |names: &[&str]| Action::DeleteWorktrees {
+            paths: names.iter().map(|n| folder(n)).collect(),
+            branches: false,
+        };
+        h.tool.run(
+            &ctx,
+            path.clone(),
+            action(&["first"]),
+            None,
+            egui::ViewportId::ROOT,
+        );
+        assert!(h.tool.job.as_ref().unwrap().progress.is_none());
+        h.until("the question", |h| h.tool.job.is_none());
+        let group = action(&["first", "second"]);
+        let approval = match Branches::new(&path).execute(group.clone(), None, &Default::default())
+        {
+            Outcome::Warning(w) => w,
+            other => panic!("{other:?}"),
+        };
+        h.tool
+            .run(&ctx, path, group, Some(approval), egui::ViewportId::ROOT);
+        let progress = h.tool.job.as_ref().unwrap().progress.clone();
+        let progress = progress.expect("a group is counted");
+        h.until("deleted", |h| h.tool.job.is_none());
+        let at = At {
+            n: 2,
+            of: 2,
+            name: "second".into(),
+        };
+        assert_eq!(progress.get(), Some(at));
+        assert!(!folder("first").exists() && !folder("second").exists());
     }
 
     /// A failed operation's notification with `error`, placed and sized.

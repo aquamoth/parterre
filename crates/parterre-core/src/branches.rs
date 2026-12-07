@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use parterre_util::{CancelTree, StartError};
 
@@ -1101,11 +1101,38 @@ pub enum Outcome {
     Diverged(Box<crate::remote::Diverged>),
 }
 
+/// Which of a group an operation is at, as `3/12 · <folder>`: shared with the window showing
+/// it while the operation runs (#456).
+#[derive(Clone, Debug, Default)]
+pub struct Progress(Arc<Mutex<Option<At>>>);
+
+/// The `n`th of `of`, counted from 1, and what it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct At {
+    pub n: usize,
+    pub of: usize,
+    pub name: String,
+}
+
+impl Progress {
+    /// Where it is now; `None` before it starts.
+    pub fn get(&self) -> Option<At> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Moves it on: the operation does, as it reaches each.
+    pub fn set(&self, at: At) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Branches {
     path: PathBuf,
     /// Where the network commands' output goes as it comes.
     live: Option<crate::remote::Live>,
+    /// Which worktree of a group is being deleted.
+    progress: Option<Progress>,
 }
 
 impl Branches {
@@ -1113,11 +1140,17 @@ impl Branches {
         Self {
             path: path.into(),
             live: None,
+            progress: None,
         }
     }
 
     pub fn with_live(mut self, live: crate::remote::Live) -> Self {
         self.live = Some(live);
+        self
+    }
+
+    pub fn with_progress(mut self, progress: Progress) -> Self {
+        self.progress = Some(progress);
         self
     }
 
@@ -1580,7 +1613,14 @@ impl Branches {
         let mut refused = Vec::new();
         let mut gone = Vec::new();
         let mut failure = None;
-        for (wt, approved) in worktrees.iter().zip(&approved.deletions) {
+        for (i, (wt, approved)) in worktrees.iter().zip(&approved.deletions).enumerate() {
+            if let Some(progress) = &self.progress {
+                progress.set(At {
+                    n: i + 1,
+                    of: worktrees.len(),
+                    name: wt.name(),
+                });
+            }
             let force = !approved.files.is_empty() || approved.refusal.is_some();
             match self.remove_worktree(&git, wt, force, cancel, report) {
                 Ok(Removal::Gone) => {

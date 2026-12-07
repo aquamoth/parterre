@@ -141,7 +141,8 @@ folder and a greyer fill. From a node's menu (or the *Git* menu, on the selected
 - *Delete worktree* deletes one, with its folder, after asking. With several nodes selected
   that have two or more between them, *Delete N worktrees* deletes them all after one
   question, which lists what each would lose. Tick *Also delete local branch* there to delete
-  their branches too; the question then counts the commits only those branches had.
+  their branches too; the question then counts the commits only those branches had. They go
+  one at a time, and the notification says which: `2/3 · feature-b`.
 - *Actions* › *Open in file manager* / *Open in terminal* opens its folder; *Copy folder path*
   copies its path.
 
