@@ -1791,7 +1791,7 @@ impl Branches {
         );
         if let Some(Moved { to, admin }) = moved {
             // Git let go of it, whatever else it said: the worktree is gone.
-            if !admin.exists() {
+            if matches!(admin.try_exists(), Ok(false)) {
                 trash::empty_in_background(&catalog.common_dir);
                 return Ok(Removal::Gone);
             }
@@ -1902,9 +1902,10 @@ fn move_aside(catalog: &Catalog, wt: &Worktree, force: bool, report: &mut Report
         return None;
     }
     let common_dir = &catalog.common_dir;
-    // Started in it, parterre holds it as its current folder: it goes where nothing is deleted.
+    // Started in it, parterre holds it as its current folder: it goes where nothing is deleted,
+    // and that no deletion ever moves.
     if std::env::current_dir().is_ok_and(|cwd| on_disk(&cwd).starts_with(on_disk(&wt.path))) {
-        let _ = std::env::set_current_dir(common_dir);
+        let _ = std::env::set_current_dir(std::env::temp_dir());
     }
     let moved = |to| Moved {
         to,
@@ -1925,14 +1926,20 @@ fn move_aside(catalog: &Catalog, wt: &Worktree, force: bool, report: &mut Report
     trash::move_aside(&wt.path, common_dir).ok().map(moved)
 }
 
-/// Whether `git worktree remove` without `--force` refuses the worktree in `folder`, clean as
-/// the losses found it: for a submodule, checked out or with its repository in the worktree's
-/// `admin` folder.
+/// Whether `git worktree remove` without `--force` refuses the worktree in `folder`: for a
+/// change or an untracked file, or a submodule, checked out or with its repository in the
+/// worktree's `admin` folder. Looked at again here, not taken from the question: in a group, a
+/// file may be written into a worktree while the ones before it are deleted.
 fn git_would_refuse(folder: &Path, admin: &Path) -> bool {
     if admin.join("modules").exists() {
         return true;
     }
-    let Ok(index) = Git::new(folder).run(&["ls-files", "--stage", "-z"]) else {
+    let git = Git::new(folder);
+    let status = git.run(&["status", "--porcelain", "--ignore-submodules=none"]);
+    if !status.is_ok_and(|s| s.is_empty()) {
+        return true;
+    }
+    let Ok(index) = git.run(&["ls-files", "--stage", "-z"]) else {
         return true;
     };
     index

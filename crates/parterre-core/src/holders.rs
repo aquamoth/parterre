@@ -187,8 +187,8 @@ mod windows {
     }
 
     /// A process opened to be named and killed, held from when it is found: its id may be
-    /// another's once it's gone.
-    struct Process(HANDLE);
+    /// another's once it's gone. Named as it is opened, as it can't be once killed.
+    struct Process(HANDLE, String);
 
     impl Drop for Process {
         fn drop(&mut self) {
@@ -203,26 +203,29 @@ mod windows {
     fn open(id: u32) -> Option<Process> {
         // SAFETY: opening a process by id; a null handle is checked.
         let handle = unsafe { OpenProcess(ACCESS, 0, id) };
-        (!handle.is_null()).then_some(Process(handle))
+        if handle.is_null() {
+            return None;
+        }
+        let name = image_name(handle);
+        Some(Process(handle, name))
     }
 
-    impl Process {
-        /// Its executable's file name, asked of the process itself.
-        fn name(&self) -> String {
-            let mut buffer = vec![0u16; 1024];
-            let mut len = buffer.len() as u32;
-            // SAFETY: `buffer` holds `len` characters; `len` is written back.
-            let named =
-                unsafe { QueryFullProcessImageNameW(self.0, 0, buffer.as_mut_ptr(), &mut len) };
-            if named == 0 {
-                return String::new();
-            }
-            let path = String::from_utf16_lossy(&buffer[..len as usize]);
-            path.rsplit(['\\', '/'])
-                .next()
-                .unwrap_or_default()
-                .to_owned()
+    /// The file name of `process`'s executable, asked of the process itself; empty when it
+    /// won't say.
+    fn image_name(process: HANDLE) -> String {
+        let mut buffer = vec![0u16; 1024];
+        let mut len = buffer.len() as u32;
+        // SAFETY: `buffer` holds `len` characters; `len` is written back.
+        let named =
+            unsafe { QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut len) };
+        if named == 0 {
+            return String::new();
         }
+        let path = String::from_utf16_lossy(&buffer[..len as usize]);
+        path.rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default()
+            .to_owned()
     }
 
     /// A folder looked for, as given and as it is on disk. `None` for a drive's root, which
@@ -276,7 +279,7 @@ mod windows {
 
     fn holder(id: u32, process: &Process) -> Holder {
         Holder {
-            name: process.name(),
+            name: process.1.clone(),
             id,
         }
     }
@@ -291,6 +294,9 @@ mod windows {
         let mut opened = Opened::new();
         let mut drives = HashMap::new();
         for id in process_ids() {
+            if opened.left_alone(id) {
+                continue;
+            }
             let mut held = vec![false; folders.len()];
             modules(id, |module| {
                 for (i, folder) in folders.iter().enumerate() {
@@ -331,21 +337,24 @@ mod windows {
             Opened(HashMap::new(), me, mine)
         }
 
+        /// Whether process `id` is left alone, by its id alone.
+        fn left_alone(&self, id: u32) -> bool {
+            id == self.1 || id <= 4 || service(id)
+        }
+
         fn get(&mut self, id: u32) -> Option<&Process> {
-            let (me, mine) = (self.1, &self.2);
-            self.0
-                .entry(id)
-                .or_insert_with(|| {
-                    if id == me || id <= 4 || service(id) {
-                        return None;
-                    }
-                    let process = open(id)?;
-                    let name = process.name();
-                    let left = name.eq_ignore_ascii_case("explorer.exe")
-                        || name.eq_ignore_ascii_case(mine);
-                    (!left).then_some(process)
-                })
-                .as_ref()
+            if !self.0.contains_key(&id) {
+                let process = (!self.left_alone(id)).then(|| open(id)).flatten();
+                // One that won't say what it is may be the shell or a parterre: left alone.
+                let process = process.filter(|p| {
+                    let name = &p.1;
+                    !name.is_empty()
+                        && !name.eq_ignore_ascii_case("explorer.exe")
+                        && !name.eq_ignore_ascii_case(&self.2)
+                });
+                self.0.insert(id, process);
+            }
+            self.0.get(&id).and_then(Option::as_ref)
         }
     }
 

@@ -2559,7 +2559,8 @@ impl Tool {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             // A long folder name is cut, whole on hover, so *Cancel* stays in
-                            // the notification.
+                            // the notification. A deletion that has started has none: it is as
+                            // good as done.
                             let cancellable = job.deleting.is_empty();
                             let cancel = if cancellable {
                                 button_width(ui, "Cancel")

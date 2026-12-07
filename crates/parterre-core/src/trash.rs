@@ -126,7 +126,7 @@ pub fn empty_with(program: PathBuf) {
 /// Empties `common_dir`'s trash in the background: in a process of its own when
 /// [`empty_with`] named the program, else on a thread.
 pub fn empty_in_background(common_dir: &Path) {
-    if common_dir.as_os_str().is_empty() || !folder(common_dir).is_dir() {
+    if common_dir.as_os_str().is_empty() || own_folder(common_dir).is_none() {
         return;
     }
     let program = EMPTIER.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -214,12 +214,12 @@ pub fn empty_now(common_dir: &Path) {
     };
     // What couldn't be deleted is left for next time, not tried again and again.
     let mut stuck = Vec::new();
-    let fresh = |stuck: &[PathBuf]| -> Vec<PathBuf> {
-        let found = deletable(common_dir);
+    let fresh = |stuck: &[PathBuf], claimed: bool| -> Vec<PathBuf> {
+        let found = deletable(common_dir, claimed);
         found.into_iter().filter(|p| !stuck.contains(p)).collect()
     };
     loop {
-        let found = fresh(&stuck);
+        let found = fresh(&stuck, true);
         if !found.is_empty() {
             stuck.extend(empty(common_dir, found));
             continue;
@@ -230,7 +230,8 @@ pub fn empty_now(common_dir: &Path) {
             let _ = std::fs::remove_dir(trash);
         }
         drop(lock);
-        if fresh(&stuck).is_empty() {
+        // Only looked at: renaming is for whoever holds the lock.
+        if fresh(&stuck, false).is_empty() {
             return;
         }
         match claim(common_dir) {
@@ -252,11 +253,11 @@ fn claim(common_dir: &Path) -> Option<File> {
     Some(lock)
 }
 
-/// What in `common_dir`'s trash git has let go of, each renamed `….gone` first, so that what
-/// a quit or a crash leaves halfway, its `.git` gone with the rest, still goes. Windows: by the
-/// `\\?\` form of its paths, the only one that names a file called `NUL` or `CON` and not the
-/// device (#449).
-fn deletable(common_dir: &Path) -> Vec<PathBuf> {
+/// What in `common_dir`'s trash git has let go of, each renamed `….gone` first when the lock
+/// is `claimed`, so that what a quit or a crash leaves halfway, its `.git` gone with the rest,
+/// still goes. Windows: by the `\\?\` form of its paths, the only one that names a file called
+/// `NUL` or `CON` and not the device (#449).
+fn deletable(common_dir: &Path, claimed: bool) -> Vec<PathBuf> {
     let Some(trash) = own_folder(common_dir).and_then(|t| std::fs::canonicalize(t).ok()) else {
         return Vec::new();
     };
@@ -273,6 +274,9 @@ fn deletable(common_dir: &Path) -> Vec<PathBuf> {
             }
             if !let_go(&path, common_dir) {
                 return None;
+            }
+            if !claimed {
+                return Some(path);
             }
             let gone = trash.join(format!("{name}{GONE}"));
             std::fs::rename(&path, &gone).ok()?;
@@ -458,7 +462,7 @@ mod tests {
         let moved = move_aside(&wt, &common).unwrap();
         assert!(!wt.exists() && moved.join("a/b/c").exists());
         assert!(moved.starts_with(folder(&common)));
-        assert!(empty(&common, deletable(&common)).is_empty());
+        assert!(empty(&common, deletable(&common, true)).is_empty());
         assert!(!folder(&common).exists());
     }
 
@@ -488,7 +492,7 @@ mod tests {
         std::fs::create_dir_all(top.join(&half)).unwrap();
         std::fs::write(top.join(&half).join("file"), "deep").unwrap();
         std::fs::rename(&top, entry.join(&half).join("top")).unwrap();
-        assert!(empty(&common, deletable(&common)).is_empty());
+        assert!(empty(&common, deletable(&common, true)).is_empty());
         assert!(!folder(&common).exists());
     }
 
@@ -515,11 +519,18 @@ mod tests {
         std::fs::write(trash.join("malformed/.git"), "not a gitdir line").unwrap();
         // One a quit left halfway, renamed as it was being deleted.
         std::fs::create_dir_all(trash.join("half.gone/sub")).unwrap();
-        assert_eq!(deletable(&common).len(), 1, "only the half-deleted one");
-        empty(&common, deletable(&common));
+        assert_eq!(
+            deletable(&common, true).len(),
+            1,
+            "only the half-deleted one"
+        );
+        empty(&common, deletable(&common, true));
         assert!(moved.exists() && !trash.join("half.gone").exists());
         std::fs::remove_dir(&admin).unwrap();
-        empty(&common, deletable(&common));
+        // Looked at without the lock, it is found and left as it is.
+        assert_eq!(deletable(&common, false), std::slice::from_ref(&moved));
+        assert!(moved.exists());
+        empty(&common, deletable(&common, true));
         assert!(!moved.exists());
         let left: Vec<_> = std::fs::read_dir(&trash)
             .unwrap()
@@ -541,7 +552,7 @@ mod tests {
         std::fs::create_dir_all(elsewhere.join("kept.gone")).unwrap();
         std::fs::write(elsewhere.join("kept.gone/file"), "x").unwrap();
         std::os::unix::fs::symlink(&elsewhere, folder(&common)).unwrap();
-        assert!(deletable(&common).is_empty());
+        assert!(deletable(&common, true).is_empty());
         empty_now(&common);
         assert!(elsewhere.join("kept.gone/file").exists());
         let wt = dir.path().join("wt");
