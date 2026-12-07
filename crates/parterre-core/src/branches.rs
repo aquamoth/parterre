@@ -12,7 +12,7 @@ use crate::in_use;
 use crate::operation::{git_args, run, run_or_fail, verify_commit};
 use crate::repo::DEFAULT_ABBREV_LEN;
 use crate::text::capitalized;
-use crate::worktree_folder::same_path_on_disk;
+use crate::worktree_folder::{NotRemoved, remove_left_behind, same_path_on_disk};
 use crate::{Oid, Repo};
 
 #[derive(Clone, Debug)]
@@ -1595,17 +1595,40 @@ impl Branches {
                 .any(|w| same_path_on_disk(&w.path, &wt.path));
             if !registered {
                 if wt.path.exists() {
-                    // Windows: a file in use stops the deletion halfway, after git has let go.
-                    // Git says only "Invalid argument"; the program holding it says why (#445).
                     let left = format!(
                         "The worktree is gone from git, but its folder was left behind: {}.",
                         wt.path.display()
                     );
-                    return Err(Error::Failed(match in_use::find(&wt.path) {
-                        Some(in_use) => format!("{left} {}", in_use.explain()),
-                        None if output.is_empty() => format!("{left} Delete it yourself."),
-                        None => format!("{left} Delete it yourself.\n\n{output}"),
-                    }));
+                    // Windows: a file in use stops the deletion halfway, after git has let go.
+                    // Git says only "Invalid argument"; the program holding it says why, and
+                    // nothing more is deleted (#445).
+                    if let Some(in_use) = in_use::find(&wt.path) {
+                        return Err(Error::Failed(format!("{left} {}", in_use.explain())));
+                    }
+                    // Nothing holds it. Windows: git deletes no file named NUL, CON… and leaves
+                    // the folder that holds it; parterre finishes deleting what was approved,
+                    // and only that (#449).
+                    let kept: Vec<&Path> = after
+                        .worktrees
+                        .iter()
+                        .map(|w| w.path.as_path())
+                        .chain([after.main.as_path(), self.path.as_path()])
+                        .collect();
+                    let text = match remove_left_behind(&wt.path, &kept) {
+                        Ok(()) if !wt.path.exists() => None,
+                        Ok(()) => Some(format!("{left} Delete it yourself.")),
+                        Err(NotRemoved::Refused(why)) => Some(format!("{left} {why}")),
+                        Err(NotRemoved::Failed(error)) => {
+                            Some(format!("{left} Delete it yourself.\n\nerror: {error}"))
+                        }
+                    };
+                    if let Some(text) = text {
+                        return Err(Error::Failed(if output.is_empty() {
+                            text
+                        } else {
+                            format!("{text}\n\n{output}")
+                        }));
+                    }
                 }
                 if let Some(b) = approved.branch.as_ref().filter(|_| branches) {
                     gone.push(BranchTip {
