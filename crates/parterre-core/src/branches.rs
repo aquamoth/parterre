@@ -1544,7 +1544,7 @@ impl Branches {
     /// or after git refused anyway, does it force. They go one by one; the ones git refuses are
     /// asked about again, together, and a failure stops the rest. With `branches`, the branches
     /// of the ones removed go next, as deleting branches does, without asking again for what
-    /// was approved.
+    /// was approved; after a failure too, before it is reported (#450).
     fn delete_worktrees(
         &self,
         catalog: &Catalog,
@@ -1579,76 +1579,34 @@ impl Branches {
         };
         let mut refused = Vec::new();
         let mut gone = Vec::new();
+        let mut failure = None;
         for (wt, approved) in worktrees.iter().zip(&approved.deletions) {
             let force = !approved.files.is_empty() || approved.refusal.is_some();
-            let removed = run(
-                &git,
-                worktree_remove_command(&wt.path, force),
-                cancel,
-                report,
-            )?;
-            let output = report.last_output();
-            let after = Catalog::load(&self.path)?;
-            let registered = after
-                .worktrees
-                .iter()
-                .any(|w| same_path_on_disk(&w.path, &wt.path));
-            if !registered {
-                if wt.path.exists() {
-                    let left = format!(
-                        "The worktree is gone from git, but its folder was left behind: {}.",
-                        wt.path.display()
-                    );
-                    // Windows: a file in use stops the deletion halfway, after git has let go.
-                    // Git says only "Invalid argument"; the program holding it says why, and
-                    // nothing more is deleted (#445).
-                    if let Some(in_use) = in_use::find(&wt.path) {
-                        return Err(Error::Failed(format!("{left} {}", in_use.explain())));
-                    }
-                    // Nothing holds it. Windows: git deletes no file named NUL, CON… and leaves
-                    // the folder that holds it; parterre finishes deleting what was approved,
-                    // and only that (#449).
-                    let kept: Vec<&Path> = after
-                        .worktrees
-                        .iter()
-                        .map(|w| w.path.as_path())
-                        .chain([after.main.as_path(), self.path.as_path()])
-                        .collect();
-                    let text = match remove_left_behind(&wt.path, &kept) {
-                        Ok(()) if !wt.path.exists() => None,
-                        Ok(()) => Some(format!("{left} Delete it yourself.")),
-                        Err(NotRemoved::Refused(why)) => Some(format!("{left} {why}")),
-                        Err(NotRemoved::Failed(error)) => {
-                            Some(format!("{left} Delete it yourself.\n\nerror: {error}"))
-                        }
-                    };
-                    if let Some(text) = text {
-                        return Err(Error::Failed(if output.is_empty() {
-                            text
-                        } else {
-                            format!("{text}\n\n{output}")
-                        }));
+            match self.remove_worktree(&git, wt, force, cancel, report) {
+                Ok(Removal::Gone) => {
+                    if let Some(b) = approved.branch.as_ref().filter(|_| branches) {
+                        gone.push(BranchTip {
+                            name: b.name.clone(),
+                            tip: b.tip,
+                        });
                     }
                 }
-                if let Some(b) = approved.branch.as_ref().filter(|_| branches) {
-                    gone.push(BranchTip {
-                        name: b.name.clone(),
-                        tip: b.tip,
-                    });
+                Ok(Removal::Refused(output)) => refused.push((wt.path.clone(), output)),
+                Err(error) => {
+                    failure = Some(error);
+                    break;
                 }
-                continue;
             }
-            if removed || force {
-                return Err(Error::Failed(output));
-            }
-            refused.push((wt.path.clone(), output));
+        }
+        // What deleting them loses now is at most what was approved: the worktrees that are
+        // left, and their branches, only keep more.
+        let allowed = &approved.commits;
+        let approved =
+            |_: Option<Oid>, commits: &[Oid]| commits.iter().all(|c| allowed.contains(c));
+        if let Some(failure) = failure {
+            return Err(self.after_failure(failure, &gone, &approved, cancel, report));
         }
         if !gone.is_empty() {
-            // What deleting them loses now is at most what was approved: the worktrees that
-            // are left, and their branches, only keep more.
-            let allowed = &approved.commits;
-            let approved =
-                |_: Option<Oid>, commits: &[Oid]| commits.iter().all(|c| allowed.contains(c));
             let after = Catalog::load(&self.path)?;
             if let Some(warning) = self.delete_branches(&after, &gone, &approved, cancel, report)? {
                 return Ok(Some(warning));
@@ -1657,12 +1615,67 @@ impl Branches {
         if refused.is_empty() {
             return Ok(None);
         }
+        self.ask_again(&git, branches, refused)
+    }
+
+    /// What to report once `failure` stopped a batch of worktrees: the branches of those
+    /// already `gone` are deleted first, as approved, and any still left are named with it
+    /// (#450). Once cancelled, no git starts.
+    fn after_failure(
+        &self,
+        failure: Error,
+        gone: &[BranchTip],
+        approved: &dyn Fn(Option<Oid>, &[Oid]) -> bool,
+        cancel: &CancelTree,
+        report: &mut Report,
+    ) -> Error {
+        if gone.is_empty() || matches!(failure, Error::Cancelled) {
+            return failure;
+        }
+        let deleted = Catalog::load(&self.path)
+            .and_then(|after| self.delete_branches(&after, gone, approved, cancel, report));
+        let why = match deleted {
+            Ok(None) => return failure,
+            Ok(Some(_)) => "Deleting them now loses commits that weren't approved.".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        // `branch -d` may have deleted some before the rest failed: name only those left.
+        let left = Catalog::load(&self.path).ok();
+        let names: Vec<&str> = gone
+            .iter()
+            .map(|b| b.name.as_str())
+            .filter(|name| {
+                left.as_ref()
+                    .is_none_or(|c| c.locals.iter().any(|l| l.name == *name))
+            })
+            .collect();
+        if names.is_empty() {
+            return failure;
+        }
+        // Whatever stopped the batch, it is shown as its text, so a plain failure carries both.
+        let kept = format!("Branches kept: {}. {}", names.join(", "), why.trim());
+        let text = [failure.to_string(), kept]
+            .iter()
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        Error::Failed(text)
+    }
+
+    /// The worktrees git refused although nothing was found at risk, asked about again.
+    fn ask_again(
+        &self,
+        git: &Git,
+        branches: bool,
+        refused: Vec<(PathBuf, String)>,
+    ) -> Result<Option<Warning>, Error> {
         // Git refused although nothing was found at risk: it changed since, or git knows of
         // something parterre doesn't (submodules). Ask again, with what's at risk now.
         let after = Catalog::load(&self.path)?;
         let paths: Vec<PathBuf> = refused.iter().map(|(p, _)| p.clone()).collect();
         let worktrees = find_worktrees(&after, &paths)?;
-        let mut deletions = worktree_losses(&git, &after, &worktrees)?;
+        let mut deletions = worktree_losses(git, &after, &worktrees)?;
         for (d, (_, output)) in deletions.iter_mut().zip(refused) {
             d.refusal = Some(output);
         }
@@ -1677,6 +1690,79 @@ impl Branches {
             deletions,
         }))
     }
+
+    /// Removes one approved worktree: gone, refused by git with what it said, or failed.
+    fn remove_worktree(
+        &self,
+        git: &Git,
+        wt: &Worktree,
+        force: bool,
+        cancel: &CancelTree,
+        report: &mut Report,
+    ) -> Result<Removal, Error> {
+        let removed = run(
+            git,
+            worktree_remove_command(&wt.path, force),
+            cancel,
+            report,
+        )?;
+        let output = report.last_output();
+        let after = Catalog::load(&self.path)?;
+        let registered = after
+            .worktrees
+            .iter()
+            .any(|w| same_path_on_disk(&w.path, &wt.path));
+        if !registered {
+            if wt.path.exists() {
+                let left = format!(
+                    "The worktree is gone from git, but its folder was left behind: {}.",
+                    wt.path.display()
+                );
+                // Windows: a file in use stops the deletion halfway, after git has let go.
+                // Git says only "Invalid argument"; the program holding it says why, and
+                // nothing more is deleted (#445).
+                if let Some(in_use) = in_use::find(&wt.path) {
+                    return Err(Error::Failed(format!("{left} {}", in_use.explain())));
+                }
+                // Nothing holds it. Windows: git deletes no file named NUL, CON… and leaves
+                // the folder that holds it; parterre finishes deleting what was approved,
+                // and only that (#449).
+                let kept: Vec<&Path> = after
+                    .worktrees
+                    .iter()
+                    .map(|w| w.path.as_path())
+                    .chain([after.main.as_path(), self.path.as_path()])
+                    .collect();
+                let text = match remove_left_behind(&wt.path, &kept) {
+                    Ok(()) if !wt.path.exists() => None,
+                    Ok(()) => Some(format!("{left} Delete it yourself.")),
+                    Err(NotRemoved::Refused(why)) => Some(format!("{left} {why}")),
+                    Err(NotRemoved::Failed(error)) => {
+                        Some(format!("{left} Delete it yourself.\n\nerror: {error}"))
+                    }
+                };
+                if let Some(text) = text {
+                    return Err(Error::Failed(if output.is_empty() {
+                        text
+                    } else {
+                        format!("{text}\n\n{output}")
+                    }));
+                }
+            }
+            return Ok(Removal::Gone);
+        }
+        if removed || force {
+            return Err(Error::Failed(output));
+        }
+        Ok(Removal::Refused(output))
+    }
+}
+
+/// What became of one worktree [`Branches::remove_worktree`] removed.
+enum Removal {
+    Gone,
+    /// Git refused, with what it said.
+    Refused(String),
 }
 
 /// The graph to show lost `commits` in, loaded with them.

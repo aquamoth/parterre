@@ -588,6 +588,30 @@ fn a_folder_left_behind_that_cannot_be_deleted_is_still_explained() {
     assert!(next.exists() && registered(&r, "next"));
 }
 
+/// A failure partway through still deletes the branches of the worktrees already gone, then
+/// says what failed; the failing one keeps its branch (#450).
+#[cfg(unix)]
+#[test]
+fn a_failure_partway_still_deletes_the_branches_of_the_worktrees_gone() {
+    let (r, others, _) = repository();
+    let first = worktree(&r, others.path(), "first", &["-b", "first"]);
+    let path = worktree(&r, others.path(), "stuck", &["-b", "stuck"]);
+    let sub = path.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("kept"), "x").unwrap();
+    let action = with_branches(deletions(&r, &["first", "stuck"]));
+    let approval = warning(execute(&r, action.clone(), None));
+    let Some(_read_only) = ReadOnly::make(&sub) else {
+        return;
+    };
+    let error = failed(execute(&r, action, Some(&approval)));
+    assert!(error.contains("left behind"), "{error}");
+    assert!(!error.contains("Branches kept"), "{error}");
+    assert!(!first.exists() && !registered(&r, "first"));
+    assert!(!branch_exists(&r, "first"));
+    assert!(branch_exists(&r, "stuck"));
+}
+
 /// A worktree git still has inside the folder left behind is named, and nothing more is
 /// deleted: not "Delete it yourself", which would delete it too (#449).
 #[cfg(unix)]
