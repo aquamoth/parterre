@@ -1,0 +1,291 @@
+//! Deleting a worktree's folder by moving it aside first (#464). On one volume a rename takes
+//! a moment however many files there are, where deleting them takes about 140 µs each on
+//! Windows with Defender on (#457, #463): the files go afterwards, in the background, from
+//! `parterre-trash` in the repository's common git dir. What a quit or a crash leaves there
+//! goes the next time the repository is opened.
+
+use std::collections::HashSet;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The folder in the common git dir that moved worktrees wait in.
+const FOLDER: &str = "parterre-trash";
+
+/// Threads deleting one tree: more add nothing once Defender is the limit (#457).
+const THREADS: usize = 16;
+
+/// The trash folders being emptied now, so that each is emptied by one thread at a time.
+static EMPTYING: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+
+/// Where `common_dir`'s moved worktrees wait to be deleted.
+pub(crate) fn folder(common_dir: &Path) -> PathBuf {
+    common_dir.join(FOLDER)
+}
+
+/// Moves `path` into the trash of `common_dir`, under a name of its own: where it went.
+/// Fails, leaving it where it was, when another volume or a program holding something in it
+/// stands in the way.
+pub(crate) fn move_aside(path: &Path, common_dir: &Path) -> io::Result<PathBuf> {
+    let trash = folder(common_dir);
+    std::fs::create_dir_all(&trash)?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let to = trash.join(format!("{name}-{}-{nanos}", std::process::id()));
+    match std::fs::rename(path, &to) {
+        // The trash was emptied, and deleted, just then.
+        Err(e) if e.kind() == io::ErrorKind::NotFound && path.exists() => {
+            std::fs::create_dir_all(&trash)?;
+            std::fs::rename(path, &to)?;
+        }
+        other => other?,
+    }
+    Ok(to)
+}
+
+/// Puts back what [`move_aside`] moved, when git would not let go of it after all.
+pub(crate) fn put_back(moved: &Path, path: &Path) -> io::Result<()> {
+    std::fs::rename(moved, path)
+}
+
+/// Empties `common_dir`'s trash on a thread of its own, unless one is at it already. Nothing
+/// is said of what can't be deleted: it is tried again next time.
+pub fn empty_in_background(common_dir: &Path) {
+    let trash = folder(common_dir);
+    if !trash.is_dir() || !claim(&trash) {
+        return;
+    }
+    std::thread::spawn(move || {
+        loop {
+            empty(&trash);
+            // Moved in meanwhile: go on. Else let go, unless something came in just then.
+            if has_entries(&trash) {
+                continue;
+            }
+            release(&trash);
+            if !has_entries(&trash) || !claim(&trash) {
+                break;
+            }
+        }
+    });
+}
+
+/// Empties the trash of the repository at `dir`, of what a quit or a crash left there, on a
+/// thread of its own.
+pub fn empty_left_over(dir: &Path) {
+    let dir = dir.to_owned();
+    std::thread::spawn(move || {
+        if let Ok(location) = crate::git::Git::new(&dir).location() {
+            empty_in_background(&location.common_dir);
+        }
+    });
+}
+
+fn claim(trash: &Path) -> bool {
+    let mut emptying = EMPTYING.lock().unwrap_or_else(|e| e.into_inner());
+    emptying
+        .get_or_insert_with(HashSet::new)
+        .insert(trash.to_owned())
+}
+
+fn release(trash: &Path) {
+    let mut emptying = EMPTYING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(set) = emptying.as_mut() {
+        set.remove(trash);
+    }
+}
+
+fn has_entries(trash: &Path) -> bool {
+    std::fs::read_dir(trash).is_ok_and(|mut d| d.next().is_some())
+}
+
+/// Deletes everything in `trash`, then `trash` itself once empty. Windows: by the `\\?\`
+/// form of its paths, the only one that names a file called `NUL` or `CON` and not the device
+/// (#449).
+pub(crate) fn empty(trash: &Path) {
+    let Ok(trash) = std::fs::canonicalize(trash) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&trash) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        delete_tree(&path);
+        // What paths can't name, deeper than the system takes, the standard library deletes
+        // folder by folder.
+        if std::fs::symlink_metadata(&path).is_ok() {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+    let _ = std::fs::remove_dir(&trash);
+}
+
+/// Deletes `root` and everything in it on [`THREADS`] threads, never following a link or a
+/// junction: one is deleted itself. What can't be deleted is left.
+pub(crate) fn delete_tree(root: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        let _ = remove_entry(root, &meta.file_type());
+        return;
+    }
+    let queue = Queue {
+        work: Mutex::new((vec![root.to_owned()], 0)),
+        ready: std::sync::Condvar::new(),
+    };
+    let folders = Mutex::new(vec![(0, root.to_owned())]);
+    let depth_of = |p: &Path| p.components().count();
+    std::thread::scope(|s| {
+        for _ in 0..THREADS {
+            s.spawn(|| {
+                while let Some(folder) = queue.take() {
+                    let mut found = Vec::new();
+                    if let Ok(entries) = std::fs::read_dir(&folder) {
+                        for entry in entries.flatten() {
+                            let path = entry.path();
+                            match entry.file_type() {
+                                Ok(t) if t.is_dir() && !t.is_symlink() => found.push(path),
+                                Ok(t) => {
+                                    let _ = remove_entry(&path, &t);
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    folders
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(found.iter().map(|p| (depth_of(p), p.clone())));
+                    queue.done(found);
+                }
+            });
+        }
+    });
+    // The folders, deepest first, a level at a time.
+    let mut folders = folders.into_inner().unwrap_or_else(|e| e.into_inner());
+    folders.sort_by_key(|f| std::cmp::Reverse(f.0));
+    for level in folders.chunk_by(|a, b| a.0 == b.0) {
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..THREADS.min(level.len()) {
+                s.spawn(|| {
+                    while let Some((_, folder)) = level.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let _ = std::fs::remove_dir(folder);
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// A file, or a link or junction itself, never what it points to. A read-only file is made
+/// writable first, as Windows asks.
+fn remove_entry(path: &Path, kind: &std::fs::FileType) -> io::Result<()> {
+    if kind.is_symlink() {
+        // A link to a folder, and a junction, are folders to Windows.
+        return std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path));
+    }
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let mut permissions = std::fs::symlink_metadata(path)?.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            std::fs::set_permissions(path, permissions)?;
+            std::fs::remove_file(path)
+        }
+        other => other,
+    }
+}
+
+/// Folders to list, and how many threads are listing one: done when both are none.
+struct Queue {
+    work: Mutex<(Vec<PathBuf>, usize)>,
+    ready: std::sync::Condvar,
+}
+
+impl Queue {
+    fn take(&self) -> Option<PathBuf> {
+        let mut work = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(folder) = work.0.pop() {
+                work.1 += 1;
+                return Some(folder);
+            }
+            if work.1 == 0 {
+                self.ready.notify_all();
+                return None;
+            }
+            work = self.ready.wait(work).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn done(&self, found: Vec<PathBuf>) {
+        let mut work = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        work.0.extend(found);
+        work.1 -= 1;
+        self.ready.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tree_is_deleted_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("wt");
+        for p in 0..20 {
+            let d = root.join(format!("node_modules/p{p}/lib"));
+            std::fs::create_dir_all(&d).unwrap();
+            for f in 0..10 {
+                std::fs::write(d.join(format!("f{f}.js")), "x").unwrap();
+            }
+        }
+        let read_only = root.join("node_modules/p0/lib/f0.js");
+        let mut permissions = std::fs::metadata(&read_only).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&read_only, permissions).unwrap();
+        delete_tree(&root);
+        assert!(!root.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_deleted_and_not_what_it_points_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), "x").unwrap();
+        let root = dir.path().join("wt");
+        std::fs::create_dir(&root).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        delete_tree(&root);
+        assert!(!root.exists());
+        assert!(outside.join("kept").exists());
+    }
+
+    #[test]
+    fn moved_aside_then_emptied() {
+        let dir = tempfile::tempdir().unwrap();
+        let common = dir.path().join(".git");
+        std::fs::create_dir(&common).unwrap();
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(wt.join("a/b")).unwrap();
+        std::fs::write(wt.join("a/b/c"), "x").unwrap();
+        let moved = move_aside(&wt, &common).unwrap();
+        assert!(!wt.exists() && moved.join("a/b/c").exists());
+        assert!(moved.starts_with(folder(&common)));
+        empty(&folder(&common));
+        assert!(!folder(&common).exists());
+    }
+}

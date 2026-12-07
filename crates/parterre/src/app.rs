@@ -378,6 +378,7 @@ impl ParterreApp {
         let mut telemetry = privacy::Telemetry::new(privacy, automation.is_scripted());
         if let Some(repo) = &repo {
             telemetry.opened(repo);
+            parterre_core::trash::empty_left_over(&repo.path);
         }
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         // Screenshots and recordings show one window: the others go in it.
@@ -817,6 +818,7 @@ impl ParterreApp {
     fn show_opened(&mut self, repo: Repo) {
         self.recent.add(&repo.path);
         self.telemetry.opened(&repo);
+        parterre_core::trash::empty_left_over(&repo.path);
         self.show_repo(Some(repo));
     }
 

@@ -8,10 +8,12 @@ use std::sync::{Arc, Mutex};
 use parterre_util::{CancelTree, StartError};
 
 use crate::git::{Config, Git, GitError, Listing};
+use crate::holders::{self, Killed};
 use crate::in_use;
 use crate::operation::{git_args, run, run_or_fail, verify_commit};
 use crate::repo::DEFAULT_ABBREV_LEN;
 use crate::text::capitalized;
+use crate::trash;
 use crate::worktree_folder::{NotRemoved, remove_left_behind, same_path_on_disk};
 use crate::{Oid, Repo};
 
@@ -234,6 +236,8 @@ pub struct Catalog {
     /// The stash entry parterre set the open worktree's changes aside in before the revert in
     /// progress there, such as `stash@{0}`.
     pub stashed_for_revert: Option<String>,
+    /// Where deleted worktrees wait to be emptied (#464).
+    common_dir: PathBuf,
     auto_setup_rebase: bool,
     ref_tips: Vec<(String, Oid)>,
     worktree_heads: Vec<(PathBuf, Oid)>,
@@ -442,6 +446,7 @@ impl Catalog {
             root,
             conflicted,
             stashed_for_revert,
+            common_dir: location.common_dir.clone(),
             auto_setup_rebase,
             ref_tips,
             worktree_heads,
@@ -1622,7 +1627,7 @@ impl Branches {
                 });
             }
             let force = !approved.files.is_empty() || approved.refusal.is_some();
-            match self.remove_worktree(&git, wt, force, cancel, report) {
+            match self.remove_worktree(&git, catalog, wt, force, cancel, report) {
                 Ok(Removal::Gone) => {
                     if let Some(b) = approved.branch.as_ref().filter(|_| branches) {
                         gone.push(BranchTip {
@@ -1644,7 +1649,8 @@ impl Branches {
         let approved =
             |_: Option<Oid>, commits: &[Oid]| commits.iter().all(|c| allowed.contains(c));
         if let Some(failure) = failure {
-            return Err(self.after_failure(failure, &gone, &approved, cancel, report));
+            let error = self.after_failure(failure, &gone, &approved, cancel, report);
+            return Err(with_killed(error, report));
         }
         if !gone.is_empty() {
             let after = Catalog::load(&self.path)?;
@@ -1731,28 +1737,52 @@ impl Branches {
         }))
     }
 
-    /// Removes one approved worktree: gone, refused by git with what it said, or failed.
+    /// Removes one approved worktree: gone, refused by git with what it said, or failed. Its
+    /// folder is moved aside first when it can be, for git to find it gone and the files to go
+    /// in the background (#464).
     fn remove_worktree(
         &self,
         git: &Git,
+        catalog: &Catalog,
         wt: &Worktree,
         force: bool,
         cancel: &CancelTree,
         report: &mut Report,
     ) -> Result<Removal, Error> {
+        let moved = move_aside(catalog, wt, force, report);
         let removed = run(
             git,
             worktree_remove_command(&wt.path, force),
             cancel,
             report,
-        )?;
+        );
         let output = report.last_output();
-        let after = Catalog::load(&self.path)?;
-        let registered = after
-            .worktrees
-            .iter()
-            .any(|w| same_path_on_disk(&w.path, &wt.path));
-        if !registered {
+        let after = removed.and_then(|removed| Ok((removed, Catalog::load(&self.path)?)));
+        let registered = |after: &Catalog| {
+            after
+                .worktrees
+                .iter()
+                .any(|w| same_path_on_disk(&w.path, &wt.path))
+        };
+        if let Some(moved) = moved {
+            match &after {
+                Ok((_, after)) if !registered(after) => {
+                    trash::empty_in_background(&catalog.common_dir);
+                    return Ok(Removal::Gone);
+                }
+                // Git kept it, or what it did is unknown: the folder goes back.
+                _ => {
+                    if let Err(error) = trash::put_back(&moved, &wt.path) {
+                        return Err(Error::Failed(format!(
+                            "The worktree's folder couldn't be put back from {}: {error}",
+                            moved.display()
+                        )));
+                    }
+                }
+            }
+        }
+        let (removed, after) = after?;
+        if !registered(&after) {
             if wt.path.exists() {
                 let left = format!(
                     "The worktree is gone from git, but its folder was left behind: {}.",
@@ -1795,6 +1825,81 @@ impl Branches {
             return Err(Error::Failed(output));
         }
         Ok(Removal::Refused(output))
+    }
+}
+
+/// Moves `wt`'s folder into the trash, when git would delete it all the same: unless forced,
+/// only when `git status` finds nothing, as git checks before deleting a worktree; never one
+/// that is locked or has submodules, which git refuses or treats apart, nor one holding another
+/// worktree, which would go with it. Windows renames no
+/// folder something holds: the programs holding it are killed, and named in `report`. `None`
+/// when it stays, for git to delete in place.
+fn move_aside(
+    catalog: &Catalog,
+    wt: &Worktree,
+    force: bool,
+    report: &mut Report,
+) -> Option<PathBuf> {
+    if wt.main || wt.locked.is_some() || wt.path.join(".gitmodules").exists() {
+        return None;
+    }
+    let holds = |other: &Path| other != wt.path && other.starts_with(&wt.path);
+    if catalog.worktrees.iter().any(|w| holds(&w.path)) || holds(&catalog.main) {
+        return None;
+    }
+    let common_dir = &catalog.common_dir;
+    if !force {
+        let status = Git::new(&wt.path).run(&["status", "--porcelain", "--ignore-submodules=none"]);
+        if !status.is_ok_and(|s| s.is_empty()) {
+            return None;
+        }
+    }
+    match trash::move_aside(&wt.path, common_dir) {
+        Ok(moved) => return Some(moved),
+        Err(error) if !held(&error) => return None,
+        Err(_) => {}
+    }
+    let killed = holders::kill(&wt.path);
+    if killed.is_empty() {
+        return None;
+    }
+    note_killed(report, &wt.name(), &killed);
+    trash::move_aside(&wt.path, common_dir).ok()
+}
+
+/// Whether a rename failed for something holding the folder: Windows' access denied, or a
+/// sharing violation.
+fn held(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32))
+}
+
+/// A failure, with the programs killed before it, which the notice would otherwise not name.
+fn with_killed(error: Error, report: &mut Report) -> Error {
+    match report.attention.take() {
+        Some(killed) if !matches!(error, Error::Cancelled) => Error::Failed(format!(
+            "{}\n\n{}:\n{}",
+            error.to_string().trim(),
+            killed.title,
+            killed.message
+        )),
+        _ => error,
+    }
+}
+
+/// `feature-x: node.exe (5678), Code.exe (1234)`, a line for each worktree.
+fn note_killed(report: &mut Report, name: &str, killed: &[Killed]) {
+    let line = format!("{name}: {}", holders::list(killed));
+    match &mut report.attention {
+        Some(attention) => {
+            attention.message.push('\n');
+            attention.message.push_str(&line);
+        }
+        None => {
+            report.attention = Some(Attention {
+                title: "Killed what held files open".into(),
+                message: line,
+            })
+        }
     }
 }
 

@@ -68,6 +68,24 @@ fn add_submodule(path: &Path) -> TestRepo {
     sub
 }
 
+/// Keeps parterre from moving the worktree at `path` aside (#464), which it never does to one
+/// with submodules: git deletes it in place, and what it leaves is parterre's to explain.
+fn deleted_in_place(path: &Path) {
+    std::fs::write(path.join(".gitmodules"), "").unwrap();
+}
+
+/// `r`'s trash, emptied in the background: whether it is gone within a few seconds.
+fn trash_emptied(r: &TestRepo) -> bool {
+    let trash = r.path().join(".git").join("parterre-trash");
+    (0..200).any(|_| {
+        let gone = !trash.exists();
+        if !gone {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        gone
+    })
+}
+
 /// The worktree's path as the catalogue lists it, as the menus pass it on.
 fn listed(r: &TestRepo, name: &str) -> PathBuf {
     Catalog::load(r.path())
@@ -417,6 +435,94 @@ fn a_worktree_that_loses_nothing_is_confirmed_then_deleted_keeping_its_branch() 
     assert_eq!(r.git(&["branch", "--list", "clean"]), "clean");
 }
 
+/// The folder is moved aside, git finds it gone, and its files go in the background (#464).
+#[test]
+fn a_worktree_is_moved_aside_and_its_files_deleted_after() {
+    let (mut r, others, _) = repository();
+    r.write(".gitignore", b"node_modules/\n");
+    r.commit_all("ignore");
+    let path = worktree(&r, others.path(), "big", &["-b", "big"]);
+    for p in 0..20 {
+        let lib = path.join(format!("node_modules/p{p}/lib"));
+        std::fs::create_dir_all(&lib).unwrap();
+        for f in 0..20 {
+            std::fs::write(lib.join(format!("f{f}.js")), "x").unwrap();
+        }
+    }
+    let action = deletion(&r, "big");
+    let confirm = warning(execute(&r, action.clone(), None));
+    assert!(confirm.is_confirmation());
+    let report = done(execute(&r, action, Some(&confirm)));
+    assert!(!path.exists() && !registered(&r, "big"));
+    let removed = report
+        .steps
+        .iter()
+        .find(|s| {
+            s.args
+                .starts_with(&["worktree".to_owned(), "remove".to_owned()])
+        })
+        .expect("git worktree remove ran");
+    assert!(removed.success, "{}", removed.output);
+    assert!(report.attention.is_none());
+    assert!(trash_emptied(&r), "the trash is emptied");
+}
+
+/// What changed after the confirmation is asked about, and the folder stays where it is.
+#[test]
+fn a_file_added_after_the_confirmation_keeps_the_worktree_where_it_is() {
+    let (r, others, _) = repository();
+    let path = worktree(&r, others.path(), "w", &["-b", "w"]);
+    let action = deletion(&r, "w");
+    let confirm = warning(execute(&r, action.clone(), None));
+    assert!(confirm.is_confirmation());
+    std::fs::write(path.join("new"), "not lost\n").unwrap();
+    let again = warning(execute(&r, action, Some(&confirm)));
+    assert_eq!(again.deletions[0].files, ["new"]);
+    assert!(path.join("new").exists() && registered(&r, "w"));
+}
+
+/// Windows moves no folder a program is in. Whatever is, a terminal or a compiler's server
+/// nobody wants once its worktree goes, is killed, and named (#464).
+#[cfg(windows)]
+#[test]
+fn a_program_in_the_worktree_is_killed_and_named() {
+    let (r, others, _) = repository();
+    let path = worktree(&r, others.path(), "busy", &["-b", "busy"]);
+    let action = deletion(&r, "busy");
+    let confirm = warning(execute(&r, action.clone(), None));
+    let mut shell = std::process::Command::new("cmd")
+        .args(["/d", "/c", "pause"])
+        .current_dir(&path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let report = done(execute(&r, action, Some(&confirm)));
+    let status = shell.wait().unwrap();
+    assert!(!status.success(), "killed");
+    assert!(!path.exists() && !registered(&r, "busy"));
+    let attention = report.attention.expect("the killed are named");
+    let shell = format!("busy: cmd.exe ({})", shell.id());
+    assert!(attention.message.contains(&shell), "{}", attention.message);
+    assert!(trash_emptied(&r), "the trash is emptied");
+}
+
+/// A file named `NUL` goes with the rest of a worktree moved aside: by the path that names it
+/// and not the device (#449, #464).
+#[cfg(windows)]
+#[test]
+fn a_file_named_nul_goes_with_a_worktree_moved_aside() {
+    let (r, others, _) = repository();
+    let path = worktree(&r, others.path(), "reserved", &["-b", "reserved"]);
+    reserved_name_file(&path);
+    let action = deletion(&r, "reserved");
+    let approval = warning(execute(&r, action.clone(), None));
+    done(execute(&r, action, Some(&approval)));
+    assert!(!path.exists() && !registered(&r, "reserved"));
+    assert!(trash_emptied(&r), "the trash is emptied");
+}
+
 /// Windows deletes no file a program holds open, and git, having let go of the worktree, stops
 /// there and says only "Invalid argument" (#445). The file and the program holding it are named,
 /// and parterre deletes nothing more (#449): `zz`, which Windows lists after it, is kept.
@@ -492,6 +598,7 @@ fn a_file_named_nul_is_deleted_with_its_worktree() {
     let path = worktree(&r, others.path(), "reserved", &["-b", "reserved"]);
     let beside = worktree(&r, others.path(), "beside", &["-b", "beside"]);
     reserved_name_file(&path);
+    deleted_in_place(&path);
     let action = deletion(&r, "reserved");
     let approval = warning(execute(&r, action.clone(), None));
     let report = done(execute(&r, action, Some(&approval)));
@@ -509,6 +616,7 @@ fn worktrees_after_one_with_a_file_named_nul_are_deleted_too() {
     let first = worktree(&r, others.path(), "first", &["-b", "first"]);
     let second = worktree(&r, others.path(), "second", &["-b", "second"]);
     reserved_name_file(&first);
+    deleted_in_place(&first);
     let action = with_branches(deletions(&r, &["first", "second"]));
     let approval = warning(execute(&r, action.clone(), None));
     let report = done(execute(&r, action, Some(&approval)));
@@ -572,6 +680,7 @@ fn a_folder_left_behind_that_cannot_be_deleted_is_still_explained() {
     let (r, others, _) = repository();
     let path = worktree(&r, others.path(), "stuck", &["-b", "stuck"]);
     let next = worktree(&r, others.path(), "next", &["-b", "next"]);
+    deleted_in_place(&path);
     let sub = path.join("sub");
     std::fs::create_dir(&sub).unwrap();
     std::fs::write(sub.join("kept"), "x").unwrap();
@@ -596,6 +705,7 @@ fn a_failure_partway_still_deletes_the_branches_of_the_worktrees_gone() {
     let (r, others, _) = repository();
     let first = worktree(&r, others.path(), "first", &["-b", "first"]);
     let path = worktree(&r, others.path(), "stuck", &["-b", "stuck"]);
+    deleted_in_place(&path);
     let sub = path.join("sub");
     std::fs::create_dir(&sub).unwrap();
     std::fs::write(sub.join("kept"), "x").unwrap();
@@ -662,6 +772,7 @@ fn worktrees_after_one_too_deep_for_git_are_deleted_too() {
     let first = worktree(&r, others.path(), "first", &["-b", "first"]);
     let second = worktree(&r, others.path(), "second", &["-b", "second"]);
     too_deep(&first);
+    deleted_in_place(&first);
     let action = with_branches(deletions(&r, &["first", "second"]));
     let approval = warning(execute(&r, action.clone(), None));
     let report = done(execute(&r, action, Some(&approval)));
@@ -942,6 +1053,7 @@ fn a_group_that_fails_partway_says_where_it_stopped() {
     for name in ["a", "b", "c"] {
         worktree(&r, others.path(), name, &["-b", &format!("topic-{name}")]);
     }
+    deleted_in_place(&others.path().join("b"));
     let sub = others.path().join("b").join("sub");
     std::fs::create_dir(&sub).unwrap();
     std::fs::write(sub.join("kept"), "x").unwrap();
