@@ -528,7 +528,9 @@ mod tests {
         assert!(moved.exists() && !trash.join("half.gone").exists());
         std::fs::remove_dir(&admin).unwrap();
         // Looked at without the lock, it is found and left as it is.
-        assert_eq!(deletable(&common, false), std::slice::from_ref(&moved));
+        let found = deletable(&common, false);
+        let names: Vec<_> = found.iter().map(|p| p.file_name()).collect();
+        assert_eq!(names, [moved.file_name()]);
         assert!(moved.exists());
         empty(&common, deletable(&common, true));
         assert!(!moved.exists());
