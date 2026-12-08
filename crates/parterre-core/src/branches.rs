@@ -1965,11 +1965,12 @@ fn move_aside(
     if let Some(changed) = unchanged() {
         return changed;
     }
+    // Looked at after the kill even when nothing was killed: a holder that ended by itself
+    // meanwhile may have written first.
     let killed = holders::kill(&wt.path);
-    if killed.is_empty() {
-        return Aside::Left;
+    if !killed.is_empty() {
+        note_killed(report, &wt.name(), &killed);
     }
-    note_killed(report, &wt.name(), &killed);
     if let Some(changed) = unchanged() {
         return changed;
     }

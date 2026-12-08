@@ -644,12 +644,16 @@ fn files_written_by_a_holder_meanwhile_stop_a_forced_deletion() {
     let (r, others, _) = repository();
     let path = worktree(&r, others.path(), "busy", &["-b", "busy"]);
     let action = deletion(&r, "busy");
-    let log = path.join("log").display().to_string().replace('\'', "''");
-    let late = path.join("late").display().to_string().replace('\'', "''");
-    // Holds `log`, and once told to, writes a file after another into the worktree.
+    let quoted = |p: PathBuf| p.display().to_string().replace('\'', "''");
+    let (log, late) = (quoted(path.join("log")), quoted(path.join("late")));
+    let common = quoted(r.path().join(".git"));
+    // Holds `log`, and once the deletion was let through and tries to move the worktree aside,
+    // which makes the trash first, writes a file after another into it.
     let open = format!(
         "$f = [IO.File]::Open('{log}', 'Create', 'Write', 'None'); 'ready'; \
          [void][Console]::In.ReadLine(); \
+         $w = New-Object IO.FileSystemWatcher '{common}', 'parterre-trash'; 'watching'; \
+         [void]$w.WaitForChanged('Created', 60000); \
          for ($i = 0; ; $i++) {{ Set-Content -Path ('{late}-' + $i) -Value $i; Start-Sleep -Milliseconds 50 }}"
     );
     let mut writer = std::process::Command::new("powershell")
@@ -659,16 +663,17 @@ fn files_written_by_a_holder_meanwhile_stop_a_forced_deletion() {
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let mut ready = String::new();
-    std::io::BufRead::read_line(
-        &mut std::io::BufReader::new(writer.stdout.as_mut().unwrap()),
-        &mut ready,
-    )
-    .unwrap();
-    assert_eq!(ready.trim(), "ready");
+    let mut said = std::io::BufReader::new(writer.stdout.take().unwrap());
+    let mut line = || {
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut said, &mut line).unwrap();
+        line.trim().to_owned()
+    };
+    assert_eq!(line(), "ready");
     let confirm = warning(execute(&r, action.clone(), None));
     assert_eq!(confirm.deletions[0].files, ["log"]);
     writeln!(writer.stdin.as_mut().unwrap(), "go").unwrap();
+    assert_eq!(line(), "watching");
     let again = warning(execute(&r, action, Some(&confirm)));
     let _ = writer.kill();
     let _ = writer.wait();
