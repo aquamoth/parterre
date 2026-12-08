@@ -87,6 +87,37 @@ fn trash_emptied(r: &TestRepo) -> bool {
     })
 }
 
+/// Holds `r`'s trash as its emptier does, so that what a deletion moves there stays to be
+/// looked at: moved aside, and not deleted in place.
+fn trash_held(r: &TestRepo) -> std::fs::File {
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(r.path().join(".git").join("parterre-trash.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    lock
+}
+
+/// The one entry in `r`'s trash, `held` by [`trash_held`], that the worktree `name` was moved
+/// to; then, let go of, the trash emptied.
+fn moved_aside(r: &TestRepo, held: std::fs::File, name: &str, each: impl Fn(&Path)) {
+    let common = r.path().join(".git");
+    let entries: Vec<PathBuf> = std::fs::read_dir(common.join("parterre-trash"))
+        .expect("a trash")
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let entry = std::fs::canonicalize(&entries[0]).unwrap();
+    let file_name = entry.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(file_name.starts_with(&format!("{name}-")), "{file_name}");
+    each(&entry);
+    drop(held);
+    parterre_core::trash::empty_now(&common);
+    assert!(trash_emptied(r), "the trash is emptied");
+}
+
 /// The worktree's path as the catalogue lists it, as the menus pass it on.
 fn listed(r: &TestRepo, name: &str) -> PathBuf {
     Catalog::load(r.path())
@@ -457,6 +488,7 @@ fn a_worktree_is_moved_aside_and_its_files_deleted_after() {
     // place. Elsewhere one open would keep the folder where it is.
     #[cfg(target_os = "linux")]
     let open = std::fs::File::open(path.join("file")).unwrap();
+    let held = trash_held(&r);
     let report = done(execute(&r, action, Some(&confirm)));
     #[cfg(target_os = "linux")]
     {
@@ -479,7 +511,9 @@ fn a_worktree_is_moved_aside_and_its_files_deleted_after() {
         .expect("git worktree remove ran");
     assert!(removed.success, "{}", removed.output);
     assert!(report.attention.is_none());
-    assert!(trash_emptied(&r), "the trash is emptied");
+    moved_aside(&r, held, "big", |entry| {
+        assert!(entry.join("node_modules/p19/lib/f19.js").is_file());
+    });
 }
 
 /// A repository checked in as a gitlink, with no `.gitmodules`, is a submodule to git, which
@@ -581,6 +615,7 @@ fn a_program_in_the_worktree_is_named_in_the_question_then_killed() {
     let named: Vec<u32> = confirm.deletions[0].programs.iter().map(|p| p.id).collect();
     assert_eq!(named, [shell.id()], "{:?}", confirm.deletions[0].programs);
     assert_eq!(confirm.deletions[0].programs[0].name, "cmd.exe");
+    let held = trash_held(&r);
     let report = done(execute(&r, action, Some(&confirm)));
     let status = shell.wait().unwrap();
     assert!(!status.success(), "killed");
@@ -588,7 +623,9 @@ fn a_program_in_the_worktree_is_named_in_the_question_then_killed() {
     let attention = report.attention.expect("the killed are named");
     let shell = format!("busy: cmd.exe ({})", shell.id());
     assert!(attention.message.contains(&shell), "{}", attention.message);
-    assert!(trash_emptied(&r), "the trash is emptied");
+    moved_aside(&r, held, "busy", |entry| {
+        assert!(entry.join("file").is_file())
+    });
 }
 
 /// A program with only a file open in the worktree isn't looked for by the question: a look
@@ -698,9 +735,16 @@ fn a_file_named_nul_goes_with_a_worktree_moved_aside() {
     reserved_name_file(&path);
     let action = deletion(&r, "reserved");
     let approval = warning(execute(&r, action.clone(), None));
+    let held = trash_held(&r);
     done(execute(&r, action, Some(&approval)));
     assert!(!path.exists() && !registered(&r, "reserved"));
-    assert!(trash_emptied(&r), "the trash is emptied");
+    moved_aside(&r, held, "reserved", |entry| {
+        assert!(
+            std::fs::symlink_metadata(entry.join("NUL"))
+                .unwrap()
+                .is_file()
+        );
+    });
 }
 
 /// Windows deletes no file a program holds open, and git, having let go of the worktree, stops
