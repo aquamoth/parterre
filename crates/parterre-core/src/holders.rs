@@ -374,21 +374,20 @@ mod windows {
                 continue;
             }
             let mut held = vec![false; folders.len()];
-            let mut check = |path: &str| {
-                for (i, folder) in folders.iter().enumerate() {
-                    if let Some(folder) = folder {
-                        held[i] |= in_folder(path, folder, &mut drives);
-                    }
-                }
-            };
+            // A path as the program has it, in any case and maybe by an 8.3 short name, as
+            // `%TEMP%` often has: one that may be in a folder is looked up on disk, in its case,
+            // as a folder made case-sensitive may hold a `feature` and a `FEATURE` (#465).
+            // Others aren't, not to wait on a network drive's.
             let mut hold = |path: &str| {
-                check(path);
-                // An 8.3 short name, as `%TEMP%` often has, is found on disk: other paths are
-                // compared as they are, not to wait on a network drive's.
-                if path.contains('~')
-                    && let Ok(long) = std::fs::canonicalize(path)
-                {
-                    check(&long.to_string_lossy());
+                for (i, folder) in folders.iter().enumerate() {
+                    let Some(folder) = folder else { continue };
+                    if held[i] || !(path.contains('~') || in_folder(path, folder, &mut drives)) {
+                        continue;
+                    }
+                    held[i] = match std::fs::canonicalize(path) {
+                        Ok(long) => inside_as(&long.to_string_lossy(), &folder.canonical, false),
+                        Err(_) => in_folder(path, folder, &mut drives),
+                    };
                 }
             };
             modules(id, &mut hold);

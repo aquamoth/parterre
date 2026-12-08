@@ -316,40 +316,40 @@ fn empty(common_dir: &Path, found: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 /// Deletes `root` and everything in it, never following a link or a junction: one is deleted
-/// itself. [`THREADS`] threads take what `root` holds, each deleted whole by the standard
-/// library, which opens each folder by the one it is in and refuses a link put in its place
-/// meanwhile, as a program still at work in the folder may (a package manager's say). A walk
-/// by paths would delete what the link points to. What can't be deleted is left.
+/// itself. [`THREADS`] threads take the folders `root` holds, each deleted whole by the
+/// standard library, which opens each folder by the one it is in and refuses a link put in its
+/// place meanwhile, as a program still at work in the folder may (a package manager's say). A
+/// walk by paths would delete what the link points to. The rest it deletes with `root`, a
+/// read-only file on Windows without changing it: a file's permissions are never changed, as a
+/// hard link elsewhere has them too. What can't be deleted is left.
 pub(crate) fn delete_tree(root: &Path) {
     let Ok(meta) = std::fs::symlink_metadata(root) else {
         return;
     };
     if !meta.is_dir() || meta.file_type().is_symlink() {
-        let _ = remove_entry(root, &meta.file_type());
+        // A link to a folder, and a junction, are folders to Windows.
+        let _ = std::fs::remove_file(root).or_else(|_| std::fs::remove_dir(root));
         return;
     }
     let held: Vec<PathBuf> = std::fs::read_dir(root)
         .map(|entries| entries.flatten().map(|e| e.path()).collect())
         .unwrap_or_default();
+    let held: Vec<PathBuf> = held
+        .into_iter()
+        .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.is_symlink()))
+        .collect();
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..THREADS.min(held.len()) {
             s.spawn(|| {
                 while let Some(path) = held.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let Ok(meta) = std::fs::symlink_metadata(path) else {
-                        continue;
-                    };
-                    if meta.is_dir() && !meta.file_type().is_symlink() {
-                        // A link put here since is deleted itself.
-                        let _ = std::fs::remove_dir_all(path);
-                    } else {
-                        let _ = remove_entry(path, &meta.file_type());
-                    }
+                    // A link put here since is deleted itself.
+                    let _ = std::fs::remove_dir_all(path);
                 }
             });
         }
     });
-    let _ = std::fs::remove_dir(root);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// Gives the owner of every folder in `root` the right to write it, and to look into it. Each
@@ -365,6 +365,47 @@ fn writable(root: &Path) {
     if let Ok(parent) = rustix::fs::openat(CWD, parent, flags, Mode::empty()) {
         writable_at(&parent, name);
     }
+}
+
+/// The name of the file system `path` is on: `NTFS`, `exFAT`.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn file_system(path: &Path) -> Option<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetVolumePathNameW(path: *const u16, volume: *mut u16, len: u32) -> i32;
+        fn GetVolumeInformationW(
+            root: *const u16,
+            name: *mut u16,
+            name_len: u32,
+            serial: *mut u32,
+            component_len: *mut u32,
+            flags: *mut u32,
+            file_system: *mut u16,
+            file_system_len: u32,
+        ) -> i32;
+    }
+    use std::os::windows::ffi::OsStrExt as _;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut volume = vec![0u16; 1024];
+    let mut file_system = vec![0u16; 64];
+    // SAFETY: `wide` ends in a nul; each buffer holds as many characters as it says, and the
+    // pointers left null are ones the call takes as not wanted.
+    let found = unsafe {
+        GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) != 0
+            && GetVolumeInformationW(
+                volume.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                file_system.as_mut_ptr(),
+                file_system.len() as u32,
+            ) != 0
+    };
+    let len = file_system.iter().position(|&c| c == 0)?;
+    found.then(|| String::from_utf16_lossy(&file_system[..len]))
 }
 
 /// [`writable`] for the folder `name` in the one open as `parent`, then each folder in it.
@@ -441,6 +482,13 @@ fn let_owner_in<P: rustix::path::Arg + Copy>(parent: &std::os::fd::OwnedFd, name
 /// One met elsewhere is left.
 #[cfg(windows)]
 fn writable(root: &Path) {
+    // NTFS and ReFS delete a read-only file as it is: one left there is held, and its flag,
+    // which a hard link elsewhere shares, is left alone.
+    if file_system(root)
+        .is_none_or(|name| name.eq_ignore_ascii_case("NTFS") || name.eq_ignore_ascii_case("ReFS"))
+    {
+        return;
+    }
     let mut folders = vec![root.to_owned()];
     while let Some(folder) = folders.pop() {
         let Ok(entries) = std::fs::read_dir(&folder) else {
@@ -464,25 +512,6 @@ fn writable(root: &Path) {
                 let _ = std::fs::set_permissions(entry.path(), permissions);
             }
         }
-    }
-}
-
-/// A file, or a link or junction itself, never what it points to. A read-only file is made
-/// writable first, as Windows asks.
-fn remove_entry(path: &Path, kind: &std::fs::FileType) -> io::Result<()> {
-    if kind.is_symlink() {
-        // A link to a folder, and a junction, are folders to Windows.
-        return std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path));
-    }
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            let mut permissions = std::fs::symlink_metadata(path)?.permissions();
-            #[allow(clippy::permissions_set_readonly_false)]
-            permissions.set_readonly(false);
-            std::fs::set_permissions(path, permissions)?;
-            std::fs::remove_file(path)
-        }
-        other => other,
     }
 }
 
@@ -545,6 +574,26 @@ mod tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
         assert!(empty(&common, deletable(&common, true)).is_empty());
         assert!(!folder(&common).exists());
+    }
+
+    /// A file linked to one elsewhere goes, in a folder that had to be made writable first,
+    /// without the other's permissions changed: a hard link's are its inode's.
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_linked_file_keeps_the_other_names_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let common = dir.path().join(".git");
+        let outside = dir.path().join("cache");
+        std::fs::write(&outside, "shared").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let entry = folder(&common).join("wt.gone");
+        std::fs::create_dir_all(entry.join("sub")).unwrap();
+        std::fs::hard_link(&outside, entry.join("linked")).unwrap();
+        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(empty(&common, deletable(&common, true)).is_empty());
+        let mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o444);
     }
 
     /// A link in the folders made writable is left as it is, and what it points to too.
