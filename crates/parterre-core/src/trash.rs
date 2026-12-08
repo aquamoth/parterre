@@ -234,7 +234,15 @@ pub fn empty_now(common_dir: &Path) {
         if fresh(&mut stuck, false).is_empty() {
             return;
         }
-        match claim(common_dir) {
+        // Another emptier holds it, or for a moment a program this process starts, which has a
+        // copy of every file it has open until it runs: tried again a little first.
+        let again = (0..10).find_map(|_| {
+            claim(common_dir).or_else(|| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                None
+            })
+        });
+        match again {
             Some(again) => lock = again,
             None => return,
         }
