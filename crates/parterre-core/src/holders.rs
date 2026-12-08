@@ -519,8 +519,14 @@ mod windows {
         if len == 0 {
             return None;
         }
-        // Several names, each ending in a nul: the first is the one in use.
-        text(&target).strip_prefix(r"\??\").map(str::to_owned)
+        // Several names, each ending in a nul: the first is the one in use. A share's as
+        // `\\server\share`.
+        let target = text(&target);
+        let folder = target.strip_prefix(r"\??\")?;
+        Some(match folder.strip_prefix(r"UNC\") {
+            Some(share) => format!(r"\\{share}"),
+            None => folder.to_owned(),
+        })
     }
 
     /// The folder the volume `path` is on is mounted at: `C:\`, or a folder another is mounted
