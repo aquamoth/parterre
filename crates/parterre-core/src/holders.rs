@@ -67,7 +67,7 @@ pub fn list(holders: &[Holder]) -> String {
 
 /// Whether `path` is `folder` or in it, on Windows' terms: letters in any case, `\` or `/`,
 /// with or without the `\\?\` prefix.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 fn inside(path: &str, folder: &str) -> bool {
     inside_as(path, folder, true)
 }
@@ -75,6 +75,7 @@ fn inside(path: &str, folder: &str) -> bool {
 /// [`inside`], ignoring case only when `fold`: paths as a program typed them, not as the disk
 /// has them. Exact for two the system named from the disk, as a folder made case-sensitive
 /// may hold a `feature` and a `FEATURE` (#465).
+#[cfg_attr(not(windows), allow(dead_code))]
 fn inside_as(path: &str, folder: &str, fold: bool) -> bool {
     let norm = |s: &str| {
         let s = s.replace('/', "\\");
@@ -84,7 +85,14 @@ fn inside_as(path: &str, folder: &str, fold: bool) -> bool {
             .or_else(|| s.strip_prefix(r"\\?\").map(str::to_owned))
             .unwrap_or(s);
         let s = s.trim_end_matches('\\');
-        if fold { s.to_lowercase() } else { s.to_owned() }
+        if fold {
+            s.to_lowercase()
+        } else if s.as_bytes().get(1) == Some(&b':') {
+            // A drive's letter is in any case.
+            s[..1].to_ascii_uppercase() + &s[1..]
+        } else {
+            s.to_owned()
+        }
     };
     let (path, folder) = (norm(path), norm(folder));
     path == folder
@@ -106,7 +114,7 @@ mod windows {
     use std::thread::JoinHandle;
     use std::time::Duration;
 
-    use super::{Holder, inside, inside_as};
+    use super::{Holder, inside_as};
 
     type HANDLE = *mut c_void;
     const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
@@ -385,12 +393,11 @@ mod windows {
                     if held[i] || !(path.contains('~') || in_folder(path, folder, &mut drives)) {
                         continue;
                     }
-                    // One gone since the snapshot holds nothing: a loaded module or a current
-                    // folder can't be deleted, so it was let go of.
+                    // One not found there, renamed since or cut at 260 characters as Toolhelp
+                    // names a module, is taken in its case as it is.
                     held[i] = match std::fs::canonicalize(path) {
                         Ok(long) => inside_as(&long.to_string_lossy(), &folder.canonical, false),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                        Err(_) => in_folder(path, folder, &mut drives),
+                        Err(_) => in_folder_as(path, folder, &mut drives, false),
                     };
                 }
             };
@@ -464,9 +471,19 @@ mod windows {
 
     /// Whether `path` is in `folder`, as given or on disk, a `subst` drive's too.
     fn in_folder(path: &str, folder: &Folder, drives: &mut HashMap<String, String>) -> bool {
-        inside(path, &folder.given)
-            || inside(path, &folder.canonical)
-            || inside(&on_its_volume(path, drives), &folder.canonical)
+        in_folder_as(path, folder, drives, true)
+    }
+
+    /// Whether `path` is in `folder`, in any case when `fold`.
+    fn in_folder_as(
+        path: &str,
+        folder: &Folder,
+        drives: &mut HashMap<String, String>,
+        fold: bool,
+    ) -> bool {
+        inside_as(path, &folder.given, fold)
+            || inside_as(path, &folder.canonical, fold)
+            || inside_as(&on_its_volume(path, drives), &folder.canonical, fold)
     }
 
     /// Whether process `id` is a service's, in session 0.
@@ -878,6 +895,7 @@ mod tests {
         let on_disk = r"\\?\C:\repos\feature";
         assert!(inside_as(r"\\?\C:\repos\feature\a.js", on_disk, false));
         assert!(!inside_as(r"\\?\C:\repos\FEATURE\a.js", on_disk, false));
+        assert!(inside_as(r"c:\repos\feature\a.js", on_disk, false));
     }
 
     #[test]
