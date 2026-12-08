@@ -482,11 +482,13 @@ fn let_owner_in<P: rustix::path::Arg + Copy>(parent: &std::os::fd::OwnedFd, name
 /// One met elsewhere is left.
 #[cfg(windows)]
 fn writable(root: &Path) {
-    // NTFS and ReFS delete a read-only file as it is: one left there is held, and its flag,
-    // which a hard link elsewhere shares, is left alone.
-    if file_system(root)
-        .is_none_or(|name| name.eq_ignore_ascii_case("NTFS") || name.eq_ignore_ascii_case("ReFS"))
-    {
+    // Only drives without hard links: elsewhere a read-only file's flag may be shared by a
+    // link outside the worktree, and NTFS and ReFS delete one as it is anyway.
+    if !file_system(root).is_some_and(|name| {
+        ["FAT", "FAT32", "exFAT"]
+            .iter()
+            .any(|fat| name.eq_ignore_ascii_case(fat))
+    }) {
         return;
     }
     let mut folders = vec![root.to_owned()];

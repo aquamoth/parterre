@@ -385,8 +385,11 @@ mod windows {
                     if held[i] || !(path.contains('~') || in_folder(path, folder, &mut drives)) {
                         continue;
                     }
+                    // One gone since the snapshot holds nothing: a loaded module or a current
+                    // folder can't be deleted, so it was let go of.
                     held[i] = match std::fs::canonicalize(path) {
                         Ok(long) => inside_as(&long.to_string_lossy(), &folder.canonical, false),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
                         Err(_) => in_folder(path, folder, &mut drives),
                     };
                 }
