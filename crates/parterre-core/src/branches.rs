@@ -1783,7 +1783,7 @@ impl Branches {
             return Err(Error::Cancelled);
         }
         let force = !approved.files.is_empty() || approved.refusal.is_some();
-        let moved = match move_aside(catalog, wt, force.then_some(&approved.files), report) {
+        let moved = match move_aside(catalog, wt, &approved.files, force, report) {
             Aside::Changed => return Ok(Removal::Changed),
             Aside::Moved(moved) => Some(moved),
             Aside::Left => None,
@@ -1899,35 +1899,49 @@ fn on_disk(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
-/// Moves `wt`'s folder into the trash when it is [`movable`] and git would delete it all the
-/// same: unless forced, only when git's own checks before deleting a worktree pass, which it
-/// skips for a folder it finds gone; a forced one with a checked-out gitlink goes as
-/// `git worktree remove --force` deletes it. Windows renames no folder something holds:
-/// parterre leaves it if it is its own current folder, a refusal is tried again briefly, as a
-/// scanner lets go, then the programs holding it are killed and named in `report`. `None`
-/// when it stays, for git to delete in place.
 /// What [`move_aside`] did.
 enum Aside {
     Moved(Moved),
     /// For git to delete in place, or refuse.
     Left,
-    /// Left: a forced one found other files changed than were approved.
+    /// Left, and not for git: a file changed that wasn't approved.
     Changed,
 }
 
-/// Moves `wt`'s folder into the trash, when it can be: killing what holds it, once it was
-/// clean, or changed in only the `forced` files approved.
+/// Moves `wt`'s folder into the trash when it is [`movable`] and git would delete it all the
+/// same: with no file changed but the `approved` ones, and, unless `force`d, no submodule,
+/// which git refuses; a forced one with a checked-out gitlink goes as
+/// `git worktree remove --force` deletes it. Windows renames no folder something holds:
+/// parterre leaves it if it is its own current folder, a refusal is tried again briefly, as a
+/// scanner lets go, then the programs holding it are killed and named in `report`.
 fn move_aside(
     catalog: &Catalog,
     wt: &Worktree,
-    forced: Option<&Vec<String>>,
+    approved: &[String],
+    force: bool,
     report: &mut Report,
 ) -> Aside {
     let Some(admin) = movable(catalog, wt) else {
         return Aside::Left;
     };
-    if forced.is_none() && git_would_refuse(&wt.path, &admin) {
-        return Aside::Left;
+    // A file changed that wasn't approved is asked about, never left to git: under
+    // `status.showUntrackedFiles=no` an unforced `git worktree remove` takes an untracked one
+    // unseen. In a group, one may be written while the worktrees before it are deleted. One
+    // approved and clean again counts for nothing: git takes a file a holder keeps it from
+    // reading as changed, until the holder is gone.
+    let look = || {
+        let changed = uncommitted_files(&wt.path)
+            .map_or(true, |now| now.iter().any(|f| !approved.contains(f)));
+        if changed {
+            Some(Aside::Changed)
+        } else if !force && submodule_in(&wt.path, &admin) {
+            Some(Aside::Left)
+        } else {
+            None
+        }
+    };
+    if let Some(stop) = look() {
+        return stop;
     }
     let common_dir = &catalog.common_dir;
     // Started in it, parterre holds it as its current folder: it goes where nothing is deleted,
@@ -1939,24 +1953,10 @@ fn move_aside(
         to,
         admin: admin.clone(),
     };
-    // What holds the folder may write in it while it is waited for and killed: the deletion
-    // looks again before the kill, and after it, when nothing killed writes any more, as git
-    // would just before deleting. A file found keeps the folder: for git to refuse an
-    // unforced one, and a forced one with a file changed that wasn't approved isn't run.
-    // Either way the question is asked again. One approved and clean again counts for
-    // nothing: git takes a file a holder keeps it from reading as changed, until the holder
-    // is gone. Not before each brief retry: `git status` of a large worktree takes seconds.
-    let unchanged = || match forced {
-        Some(approved) => {
-            if uncommitted_files(&wt.path).is_ok_and(|now| now.iter().all(|f| approved.contains(f)))
-            {
-                None
-            } else {
-                Some(Aside::Changed)
-            }
-        }
-        None => git_would_refuse(&wt.path, &admin).then_some(Aside::Left),
-    };
+    // What holds the folder may write in it while it is waited for and killed: looked at
+    // again before the kill, and after it, when nothing killed writes any more, as git would
+    // just before deleting. Not before each brief retry: `git status` of a large worktree
+    // takes seconds.
     for _ in 0..10 {
         match trash::move_aside(&wt.path, common_dir) {
             Ok(to) => return Aside::Moved(moved(to)),
@@ -1964,8 +1964,8 @@ fn move_aside(
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
         }
     }
-    if let Some(changed) = unchanged() {
-        return changed;
+    if let Some(stop) = look() {
+        return stop;
     }
     // Looked at after the kill even when nothing was killed: a holder that ended by itself
     // meanwhile may have written first.
@@ -1973,8 +1973,8 @@ fn move_aside(
     if !killed.is_empty() {
         note_killed(report, &wt.name(), &killed);
     }
-    if let Some(changed) = unchanged() {
-        return changed;
+    if let Some(stop) = look() {
+        return stop;
     }
     match trash::move_aside(&wt.path, common_dir) {
         Ok(to) => Aside::Moved(moved(to)),
@@ -1982,26 +1982,13 @@ fn move_aside(
     }
 }
 
-/// Whether `git worktree remove` without `--force` refuses the worktree in `folder`, or
-/// would if `status.showUntrackedFiles` didn't hide untracked files: for a change or an
-/// untracked file, or a submodule, checked out or with its repository in the
-/// worktree's `admin` folder. Looked at again here, not taken from the question: in a group, a
-/// file may be written into a worktree while the ones before it are deleted.
-fn git_would_refuse(folder: &Path, admin: &Path) -> bool {
+/// Whether the worktree in `folder` has a submodule, which `git worktree remove` without
+/// `--force` refuses: checked out, or with its repository in the worktree's `admin` folder.
+fn submodule_in(folder: &Path, admin: &Path) -> bool {
     if admin.join("modules").exists() {
         return true;
     }
     let git = Git::new(folder);
-    // Untracked files whatever `status.showUntrackedFiles` says, as the question lists them.
-    let status = git.run(&[
-        "status",
-        "--porcelain",
-        "--ignore-submodules=none",
-        "--untracked-files=normal",
-    ]);
-    if !status.is_ok_and(|s| s.is_empty()) {
-        return true;
-    }
     let Ok(index) = git.run(&["ls-files", "--stage", "-z"]) else {
         return true;
     };
@@ -2061,7 +2048,7 @@ enum Removal {
     Gone,
     /// Git refused, with what it said.
     Refused(String),
-    /// A forced one found files other than those approved while waiting on what held it:
+    /// A file changed that wasn't approved, since it was asked:
     /// nothing was deleted, for the question to be asked again.
     Changed,
 }
