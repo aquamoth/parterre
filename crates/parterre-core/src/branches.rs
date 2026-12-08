@@ -1917,18 +1917,20 @@ fn move_aside(catalog: &Catalog, wt: &Worktree, force: bool, report: &mut Report
         admin: admin.clone(),
     };
     // What holds the folder may write in it while it is waited for and killed: an unforced
-    // deletion looks again before each try after the first, as git would just before deleting.
-    // A file found keeps the folder, for git to refuse and the question to be asked again.
+    // deletion looks again before the kill, and after it, when nothing killed writes any more,
+    // as git would just before deleting. A file found keeps the folder, for git to refuse and
+    // the question to be asked again. Not before each brief retry: `git status` of a large
+    // worktree takes seconds.
     let clean = || force || !git_would_refuse(&wt.path, &admin);
-    for attempt in 0..10 {
-        if attempt > 0 && !clean() {
-            return None;
-        }
+    for _ in 0..10 {
         match trash::move_aside(&wt.path, common_dir) {
             Ok(to) => return Some(moved(to)),
             Err(error) if !held(&error) => return None,
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
         }
+    }
+    if !clean() {
+        return None;
     }
     let killed = holders::kill(&wt.path);
     if killed.is_empty() {
