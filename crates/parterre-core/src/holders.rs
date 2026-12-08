@@ -121,6 +121,7 @@ mod windows {
     const TH32CS_SNAPPROCESS: u32 = 0x2;
     const TH32CS_SNAPMODULE: u32 = 0x8;
     const TH32CS_SNAPMODULE32: u32 = 0x10;
+    const ERROR_BAD_LENGTH: i32 = 24;
     const PROCESS_DUP_HANDLE: u32 = 0x40;
     const PROCESS_TERMINATE: u32 = 0x1;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -652,9 +653,20 @@ mod windows {
     /// Hands `each` the path of the executable process `id` runs and of every `.dll` or `.node`
     /// it has loaded, from one snapshot. Nothing for a process it may not look into.
     fn modules(id: u32, mut each: impl FnMut(&str)) {
-        // SAFETY: a snapshot of one process's modules, closed below.
-        let snapshot =
-            unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, id) };
+        // Taken again while the process is loading or unloading a module, as the call asks.
+        let mut tries = 0;
+        let snapshot = loop {
+            // SAFETY: a snapshot of one process's modules, closed below.
+            let snapshot =
+                unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, id) };
+            tries += 1;
+            if snapshot != INVALID_HANDLE_VALUE
+                || tries == 10
+                || std::io::Error::last_os_error().raw_os_error() != Some(ERROR_BAD_LENGTH)
+            {
+                break snapshot;
+            }
+        };
         if snapshot == INVALID_HANDLE_VALUE {
             return;
         }

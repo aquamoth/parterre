@@ -385,8 +385,13 @@ fn file_system(path: &Path) -> Option<String> {
             file_system_len: u32,
         ) -> i32;
     }
-    use std::os::windows::ffi::OsStrExt as _;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // As `holders` asks for a volume: without the `\\?\` prefix.
+    let given = path.to_string_lossy().replace('/', "\\");
+    let bare = match given.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => given.strip_prefix(r"\\?\").unwrap_or(&given).to_owned(),
+    };
+    let wide: Vec<u16> = bare.encode_utf16().chain([0]).collect();
     let mut volume = vec![0u16; 1024];
     let mut file_system = vec![0u16; 64];
     // SAFETY: `wide` ends in a nul; each buffer holds as many characters as it says, and the
