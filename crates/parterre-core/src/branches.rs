@@ -2009,7 +2009,9 @@ fn git_would_refuse(folder: &Path, admin: &Path) -> bool {
         .split('\0')
         .filter_map(|entry| entry.strip_prefix("160000 "))
         .filter_map(|entry| entry.split_once('\t'))
-        .any(|(_, path)| folder.join(path).join(".git").exists())
+        // A name git gave in bytes that aren't UTF-8 can't be looked up as it was read: one
+        // git would refuse.
+        .any(|(_, path)| path.contains('\u{FFFD}') || folder.join(path).join(".git").exists())
 }
 
 /// For each of `worktrees`, the programs deleting it kills: those holding something in its
