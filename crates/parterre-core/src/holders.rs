@@ -2,8 +2,8 @@
 //! folder while any program holds something inside it: a file open, a folder as its current
 //! folder, a `.node` or `.dll` loaded, an `.exe` running. Those are a terminal, an editor's
 //! helper, node or a compiler server nobody wants once the worktree is being deleted: the
-//! question to delete it names them (#465), and the deletion kills them. Explorer, parterre and
-//! services are never killed. Elsewhere an open file stops no rename, so nothing is.
+//! question to delete it names them (#465), and the deletion kills them. Explorer, parterre, git
+//! and services are never killed. Elsewhere an open file stops no rename, so nothing is.
 
 use std::path::{Path, PathBuf};
 
@@ -344,7 +344,8 @@ mod windows {
         let mut opened = Opened::new();
         let mut drives = HashMap::new();
         for id in process_ids() {
-            if opened.left_alone(id) {
+            // Opened first: held open, its id can't be another's by the time it's killed.
+            if opened.get(id).is_none() {
                 continue;
             }
             let mut held = vec![false; folders.len()];
@@ -366,7 +367,7 @@ mod windows {
                     hold(&long.to_string_lossy());
                 }
             }
-            if held.iter().any(|h| *h) && opened.get(id).is_some() {
+            if held.iter().any(|h| *h) {
                 for (i, _) in held.iter().enumerate().filter(|(_, h)| **h) {
                     holding[i].insert(id);
                 }
@@ -385,8 +386,9 @@ mod windows {
     }
 
     /// The processes opened so far, each once; `None` for one that may not be looked into, or
-    /// is left alone: this one, other parterres, the desktop's shell (whose windows let go of a
-    /// folder being deleted anyway), the system's own, and services, which aren't the user's.
+    /// is left alone: this one, other parterres, git, the desktop's shell (whose windows let go
+    /// of a folder being deleted anyway), the system's own, and services, which aren't the
+    /// user's.
     struct Opened(HashMap<u32, Option<Process>>, u32, String);
 
     impl Opened {
@@ -410,15 +412,23 @@ mod windows {
                 let process = (!self.left_alone(id)).then(|| open(id)).flatten();
                 // One that won't say what it is may be the shell or a parterre: left alone.
                 let process = process.filter(|p| {
-                    let name = &p.1;
+                    let name = p.1.to_ascii_lowercase();
                     !name.is_empty()
-                        && !name.eq_ignore_ascii_case("explorer.exe")
-                        && !name.eq_ignore_ascii_case(&self.2)
+                        && name != "explorer.exe"
+                        && name != self.2.to_ascii_lowercase()
+                        && !git(&name)
                 });
                 self.0.insert(id, process);
             }
             self.0.get(&id).and_then(Option::as_ref)
         }
+    }
+
+    /// Whether `name`, lowercase, is git's own: `git.exe`, `git-remote-https.exe`. Git is left
+    /// to finish: killed while it writes, it leaves a lock behind that stops the next git, and
+    /// parterre's own `git status` of the worktree is one.
+    fn git(name: &str) -> bool {
+        name == "git.exe" || name.starts_with("git-")
     }
 
     /// Whether `path` is in `folder`, as given or on disk, a `subst` drive's too.
@@ -474,20 +484,28 @@ mod windows {
     }
 
     /// The current folder of process `id`, read from its memory: its process parameters'
-    /// `CurrentDirectory`, at the offsets 64-bit Windows has kept since XP. `None` for one it
-    /// may not read, or a 32-bit build's.
+    /// `CurrentDirectory`, at the offsets Windows has kept since XP. A 32-bit program's are its
+    /// 32-bit ones, the only ones a change of folder updates. `None` for one it may not read,
+    /// or in a 32-bit build.
     fn current_folder(id: u32) -> Option<String> {
         if cfg!(not(target_pointer_width = "64")) {
             return None;
         }
-        const PARAMETERS_IN_PEB: usize = 0x20;
-        const CURRENT_DIRECTORY_IN_PARAMETERS: usize = 0x38;
         // SAFETY: opening a process by id; a null handle is checked, and closed below.
         let process =
             unsafe { OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, 0, id) };
         if process.is_null() {
             return None;
         }
+        let folder = folder_of(process);
+        // SAFETY: opened above, closed once.
+        unsafe { CloseHandle(process) };
+        folder
+    }
+
+    fn folder_of(process: HANDLE) -> Option<String> {
+        const PROCESS_BASIC_INFORMATION: u32 = 0;
+        const PROCESS_WOW64_INFORMATION: u32 = 26;
         let read = |address: usize, into: *mut c_void, size: usize| {
             let mut done = 0;
             // SAFETY: reads at most `size` bytes into `into`, which holds that many.
@@ -496,52 +514,61 @@ mod windows {
             };
             ok != 0 && done == size
         };
-        let folder = (|| {
-            let mut info = std::mem::MaybeUninit::<BasicInformation>::zeroed();
-            let size = std::mem::size_of::<BasicInformation>() as u32;
-            // SAFETY: `info` holds `size` bytes.
+        let query = |class: u32, into: *mut c_void, size: usize| {
+            // SAFETY: `into` holds `size` bytes.
             let status = unsafe {
-                NtQueryInformationProcess(
-                    process,
-                    0,
-                    info.as_mut_ptr().cast(),
-                    size,
-                    std::ptr::null_mut(),
-                )
+                NtQueryInformationProcess(process, class, into, size as u32, std::ptr::null_mut())
             };
-            if status != 0 {
+            status == 0
+        };
+        // A 32-bit program's own: `PEB32.ProcessParameters` at 0x10, its `CurrentDirectory` at
+        // 0x24, a `UNICODE_STRING` of 32-bit fields.
+        let mut peb32 = 0usize;
+        if !query(
+            PROCESS_WOW64_INFORMATION,
+            (&raw mut peb32).cast(),
+            size_of::<usize>(),
+        ) {
+            return None;
+        }
+        let (length, buffer) = if peb32 != 0 {
+            let mut parameters = 0u32;
+            if !read(peb32.checked_add(0x10)?, (&raw mut parameters).cast(), 4) || parameters == 0 {
+                return None;
+            }
+            let mut name = [0u32; 2];
+            let at = (parameters as usize).checked_add(0x24)?;
+            if !read(at, (&raw mut name).cast(), 8) {
+                return None;
+            }
+            ((name[0] & 0xffff) as usize, name[1] as usize)
+        } else {
+            let mut info = std::mem::MaybeUninit::<BasicInformation>::zeroed();
+            let size = size_of::<BasicInformation>();
+            if !query(PROCESS_BASIC_INFORMATION, info.as_mut_ptr().cast(), size) {
                 return None;
             }
             // SAFETY: zeroed, then written by the call that succeeded; every field is a number.
             let peb = unsafe { info.assume_init() }.peb;
+            // `PEB.ProcessParameters` at 0x20, its `CurrentDirectory` at 0x38.
             let mut parameters = 0usize;
-            let at = peb.checked_add(PARAMETERS_IN_PEB)?;
-            if peb == 0
-                || !read(
-                    at,
-                    (&raw mut parameters).cast(),
-                    std::mem::size_of::<usize>(),
-                )
-            {
+            let at = peb.checked_add(0x20)?;
+            if peb == 0 || !read(at, (&raw mut parameters).cast(), size_of::<usize>()) {
                 return None;
             }
             let mut name = UnicodeString::default();
-            let at = parameters.checked_add(CURRENT_DIRECTORY_IN_PARAMETERS)?;
-            let size = std::mem::size_of::<UnicodeString>();
-            if parameters == 0 || !read(at, (&raw mut name).cast(), size) {
+            let at = parameters.checked_add(0x38)?;
+            if parameters == 0 || !read(at, (&raw mut name).cast(), size_of::<UnicodeString>()) {
                 return None;
             }
-            let len = usize::from(name.length) / 2;
-            if name.buffer == 0 || len == 0 {
-                return None;
-            }
-            let mut wide = vec![0u16; len];
-            read(name.buffer, wide.as_mut_ptr().cast(), len * 2)
-                .then(|| String::from_utf16_lossy(&wide))
-        })();
-        // SAFETY: opened above, closed once.
-        unsafe { CloseHandle(process) };
-        folder
+            (usize::from(name.length), name.buffer)
+        };
+        let len = length / 2;
+        if buffer == 0 || len == 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; len];
+        read(buffer, wide.as_mut_ptr().cast(), len * 2).then(|| String::from_utf16_lossy(&wide))
     }
 
     /// Hands `each` the path of the executable process `id` runs and of every `.dll` or `.node`
@@ -593,6 +620,9 @@ mod windows {
         let mut namer = Namer::start();
         for entry in table.iter().filter(|h| h.object_type_index == file_type) {
             let id = entry.process_id as u32;
+            if holding.iter().all(|h| h.contains(&id)) {
+                continue;
+            }
             let Some(process) = opened.get(id) else {
                 continue;
             };
