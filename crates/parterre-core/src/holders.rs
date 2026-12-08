@@ -29,6 +29,21 @@ pub(crate) fn find(folders: &[PathBuf]) -> Vec<Vec<Holder>> {
     vec![Vec::new(); folders.len()]
 }
 
+/// Whether `a` and `b` are on one volume, as a folder must be to be renamed into the other's:
+/// where the programs holding it are killed. Taken to be when it can't be told.
+#[cfg(windows)]
+pub(crate) fn same_volume(a: &Path, b: &Path) -> bool {
+    match (windows::volume(a), windows::volume(b)) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+        _ => true,
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn same_volume(_a: &Path, _b: &Path) -> bool {
+    true
+}
+
 /// Kills every program holding something in `folder`: who they were.
 #[cfg(windows)]
 pub(crate) fn kill(folder: &Path) -> Vec<Holder> {
@@ -183,6 +198,7 @@ mod windows {
         ) -> i32;
         fn CancelSynchronousIo(thread: HANDLE) -> i32;
         fn QueryDosDeviceW(device: *const u16, target: *mut u16, max: u32) -> u32;
+        fn GetVolumePathNameW(path: *const u16, volume: *mut u16, len: u32) -> i32;
         fn ReadProcessMemory(
             process: HANDLE,
             address: *const c_void,
@@ -358,23 +374,26 @@ mod windows {
                 continue;
             }
             let mut held = vec![false; folders.len()];
-            let mut hold = |path: &str| {
+            let mut check = |path: &str| {
                 for (i, folder) in folders.iter().enumerate() {
                     if let Some(folder) = folder {
                         held[i] |= in_folder(path, folder, &mut drives);
                     }
                 }
             };
+            let mut hold = |path: &str| {
+                check(path);
+                // An 8.3 short name, as `%TEMP%` often has, is found on disk: other paths are
+                // compared as they are, not to wait on a network drive's.
+                if path.contains('~')
+                    && let Ok(long) = std::fs::canonicalize(path)
+                {
+                    check(&long.to_string_lossy());
+                }
+            };
             modules(id, &mut hold);
             if let Some(cwd) = current_folder(id) {
                 hold(&cwd);
-                // An 8.3 short name, as `%TEMP%` often has, is found on disk: other paths are
-                // compared as they are, not to wait on a network drive's.
-                if cwd.contains('~')
-                    && let Ok(long) = std::fs::canonicalize(&cwd)
-                {
-                    hold(&long.to_string_lossy());
-                }
             }
             if held.iter().any(|h| *h) {
                 for (i, _) in held.iter().enumerate().filter(|(_, h)| **h) {
@@ -481,6 +500,22 @@ mod windows {
         }
         // Several names, each ending in a nul: the first is the one in use.
         text(&target).strip_prefix(r"\??\").map(str::to_owned)
+    }
+
+    /// The folder the volume `path` is on is mounted at: `C:\`, or a folder another is mounted
+    /// in.
+    pub fn volume(path: &Path) -> Option<String> {
+        let wide: Vec<u16> = path
+            .to_string_lossy()
+            .replace('/', "\\")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let mut volume = vec![0u16; 1024];
+        // SAFETY: `wide` ends in a nul; `volume` holds as many characters as it says.
+        let found =
+            unsafe { GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) };
+        (found != 0).then(|| text(&volume))
     }
 
     /// Every process's id.

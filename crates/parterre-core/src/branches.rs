@@ -1960,12 +1960,14 @@ fn git_would_refuse(folder: &Path, admin: &Path) -> bool {
 }
 
 /// For each of `worktrees`, the programs deleting it kills: those holding something in its
-/// folder, when it is [`movable`]. Git deletes the others in place, and kills nothing.
+/// folder, when it is [`movable`] into the trash, on the volume of the repository's git folder.
+/// Git deletes the others in place, and kills nothing.
 fn programs_of(catalog: &Catalog, worktrees: &[&Worktree]) -> Vec<Vec<Holder>> {
     let moving: Vec<&Worktree> = worktrees
         .iter()
         .copied()
         .filter(|w| movable(catalog, w).is_some())
+        .filter(|w| holders::same_volume(&w.path, &catalog.common_dir))
         .collect();
     let paths: Vec<PathBuf> = moving.iter().map(|w| w.path.clone()).collect();
     let mut found = holders::find(&paths).into_iter();

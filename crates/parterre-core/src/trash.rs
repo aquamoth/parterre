@@ -358,9 +358,81 @@ pub(crate) fn delete_tree(root: &Path) {
 #[cfg(unix)]
 fn writable(root: &Path) {
     use rustix::fs::{CWD, Mode, OFlags};
+    let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
+        return;
+    };
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    if let Ok(parent) = rustix::fs::openat(CWD, parent, flags, Mode::empty()) {
+        writable_at(&parent, name);
+    }
+}
+
+/// [`writable`] for the folder `name` in the one open as `parent`, then each folder in it.
+#[cfg(unix)]
+fn writable_at<P: rustix::path::Arg + Copy>(parent: &std::os::fd::OwnedFd, name: P) {
+    use rustix::fs::{FileType, Mode, OFlags};
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    if let Ok(folder) = rustix::fs::openat(CWD, root, flags, Mode::empty()) {
-        writable_in(&folder, flags);
+    let folder = match rustix::fs::openat(parent, name, flags, Mode::empty()) {
+        Ok(folder) => folder,
+        // Not even its owner may read it: let in first.
+        Err(rustix::io::Errno::ACCESS) => {
+            let_owner_in(parent, name);
+            match rustix::fs::openat(parent, name, flags, Mode::empty()) {
+                Ok(folder) => folder,
+                Err(_) => return,
+            }
+        }
+        Err(_) => return,
+    };
+    if let Ok(stat) = rustix::fs::fstat(&folder) {
+        let mode = Mode::from_raw_mode(stat.st_mode as rustix::fs::RawMode) | Mode::RWXU;
+        let _ = rustix::fs::fchmod(&folder, mode);
+    }
+    let Ok(entries) = rustix::fs::Dir::read_from(&folder) else {
+        return;
+    };
+    let folders: Vec<std::ffi::CString> = entries
+        .flatten()
+        .filter(|e| matches!(e.file_type(), FileType::Directory | FileType::Unknown))
+        .map(|e| e.file_name().to_owned())
+        .filter(|name| name.as_bytes() != b"." && name.as_bytes() != b"..")
+        .collect();
+    for name in folders {
+        writable_at(&folder, name.as_c_str());
+    }
+}
+
+/// Gives the owner of folder `name` in `parent`, which it may not open, the right to: on Linux
+/// through a handle on that very folder, which opening a link refuses; elsewhere by a change
+/// that leaves a link put in its place as it is.
+#[cfg(unix)]
+fn let_owner_in<P: rustix::path::Arg + Copy>(parent: &std::os::fd::OwnedFd, name: P) {
+    use rustix::fs::Mode;
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::OFlags;
+        let only_the_folder = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let Ok(folder) = rustix::fs::openat(parent, name, only_the_folder, Mode::empty()) else {
+            return;
+        };
+        let Ok(stat) = rustix::fs::fstat(&folder) else {
+            return;
+        };
+        let mode = Mode::from_raw_mode(stat.st_mode as rustix::fs::RawMode) | Mode::RWXU;
+        let itself = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&folder));
+        let _ = rustix::fs::chmod(itself.as_str(), mode);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        use rustix::fs::{AtFlags, FileType};
+        let Ok(stat) = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) else {
+            return;
+        };
+        if FileType::from_raw_mode(stat.st_mode as rustix::fs::RawMode) != FileType::Directory {
+            return;
+        }
+        let mode = Mode::from_raw_mode(stat.st_mode as rustix::fs::RawMode) | Mode::RWXU;
+        let _ = rustix::fs::chmodat(parent, name, mode, AtFlags::SYMLINK_NOFOLLOW);
     }
 }
 
@@ -391,30 +463,6 @@ fn writable(root: &Path) {
                 permissions.set_readonly(false);
                 let _ = std::fs::set_permissions(entry.path(), permissions);
             }
-        }
-    }
-}
-
-/// [`writable`] for the folder open as `folder`, then each folder in it.
-#[cfg(unix)]
-fn writable_in(folder: &std::os::fd::OwnedFd, flags: rustix::fs::OFlags) {
-    use rustix::fs::{FileType, Mode};
-    if let Ok(stat) = rustix::fs::fstat(folder) {
-        let mode = Mode::from_raw_mode(stat.st_mode as rustix::fs::RawMode) | Mode::RWXU;
-        let _ = rustix::fs::fchmod(folder, mode);
-    }
-    let Ok(entries) = rustix::fs::Dir::read_from(folder) else {
-        return;
-    };
-    let folders: Vec<std::ffi::CString> = entries
-        .flatten()
-        .filter(|e| matches!(e.file_type(), FileType::Directory | FileType::Unknown))
-        .map(|e| e.file_name().to_owned())
-        .filter(|name| name.as_bytes() != b"." && name.as_bytes() != b"..")
-        .collect();
-    for name in folders {
-        if let Ok(inner) = rustix::fs::openat(folder, name.as_c_str(), flags, Mode::empty()) {
-            writable_in(&inner, flags);
         }
     }
 }
@@ -491,6 +539,10 @@ mod tests {
         std::fs::create_dir_all(&module).unwrap();
         std::fs::write(module.join("go.mod"), "module x").unwrap();
         std::fs::set_permissions(&module, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Not even readable by its owner.
+        let locked = folder(&common).join("wt.gone/locked");
+        std::fs::create_dir_all(locked.join("inner")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
         assert!(empty(&common, deletable(&common, true)).is_empty());
         assert!(!folder(&common).exists());
     }
