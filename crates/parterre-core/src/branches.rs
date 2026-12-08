@@ -1982,8 +1982,9 @@ fn move_aside(
     }
 }
 
-/// Whether `git worktree remove` without `--force` refuses the worktree in `folder`: for a
-/// change or an untracked file, or a submodule, checked out or with its repository in the
+/// Whether `git worktree remove` without `--force` refuses the worktree in `folder`, or
+/// would if `status.showUntrackedFiles` didn't hide untracked files: for a change or an
+/// untracked file, or a submodule, checked out or with its repository in the
 /// worktree's `admin` folder. Looked at again here, not taken from the question: in a group, a
 /// file may be written into a worktree while the ones before it are deleted.
 fn git_would_refuse(folder: &Path, admin: &Path) -> bool {
@@ -1991,7 +1992,13 @@ fn git_would_refuse(folder: &Path, admin: &Path) -> bool {
         return true;
     }
     let git = Git::new(folder);
-    let status = git.run(&["status", "--porcelain", "--ignore-submodules=none"]);
+    // Untracked files whatever `status.showUntrackedFiles` says, as the question lists them.
+    let status = git.run(&[
+        "status",
+        "--porcelain",
+        "--ignore-submodules=none",
+        "--untracked-files=normal",
+    ]);
     if !status.is_ok_and(|s| s.is_empty()) {
         return true;
     }
