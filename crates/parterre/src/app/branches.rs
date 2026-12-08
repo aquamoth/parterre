@@ -10,8 +10,8 @@ use std::time::Duration;
 use eframe::egui::{self, Color32, Id, Response, RichText, Ui, ViewportId, vec2};
 use parterre_core::banner::BannerTimer;
 use parterre_core::branches::{
-    Action, AddWorktree, BranchTip, Branches, Catalog, Checkout, Create, CreateDraft, Deletion,
-    Outcome, Report, Stuck, Warning, Worktree, command_text,
+    Action, AddWorktree, At, BranchTip, Branches, Catalog, Checkout, Create, CreateDraft, Deletion,
+    Outcome, Progress, Report, Stuck, Warning, Worktree, command_text,
 };
 use parterre_core::file_diff::FileDiffSpec;
 use parterre_core::merged::MergedBranches;
@@ -1433,6 +1433,21 @@ pub struct Asked {
     pub show_in_log: Option<Oid>,
 }
 
+/// The width a button with `text` takes in a row, with the space before it.
+fn button_width(ui: &Ui, text: &str) -> f32 {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        egui::TextStyle::Button.resolve(ui.style()),
+        Color32::PLACEHOLDER,
+    );
+    galley.size().x + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x
+}
+
+/// Where a group's operation is: `3/12 · <folder>`.
+fn progress_text(at: &At) -> String {
+    format!("{}/{} · {}", at.n, at.of, at.name)
+}
+
 #[derive(Debug)]
 struct Job {
     path: PathBuf,
@@ -1445,6 +1460,10 @@ struct Job {
     /// Where a reverted branch was, for the log to follow it to the new commit.
     revert_from: Option<Oid>,
     live: Option<Live>,
+    /// Which worktree of a group is being deleted.
+    progress: Option<Progress>,
+    /// The worktrees an approved deletion deletes: at once, so it has no *Cancel* (#465).
+    deleting: Vec<PathBuf>,
 }
 
 /// A revert done: the log follows the branch from `from` to the new commit `to`, which is all
@@ -1621,6 +1640,11 @@ impl Tool {
         self.job.is_some()
     }
 
+    /// The worktrees being deleted now, which nothing else should look into meanwhile.
+    pub fn deleting(&self) -> &[PathBuf] {
+        self.job.as_ref().map_or(&[], |j| &j.deleting)
+    }
+
     /// The next look at the worktree shows the banner at once, if it is stuck: after F5.
     pub fn look_at_once(&mut self) {
         self.look_at_once = true;
@@ -1778,6 +1802,25 @@ impl Tool {
                 label: job.label,
             });
             return;
+        }
+        // Done before it asked or failed, and to be seen to all the same: the programs killed.
+        let attention = match &outcome {
+            Outcome::Warning(w) => w.attention.as_ref(),
+            Outcome::Failed { report, .. } => report.attention.as_ref(),
+            _ => None,
+        };
+        if let Some(a) = attention {
+            let (title, message) = (a.title.clone(), a.message.clone());
+            self.notice(
+                ctx,
+                job.path.clone(),
+                title,
+                Report::default(),
+                Some(message),
+            );
+            if let Some(n) = self.notices.last_mut() {
+                n.attention = true;
+            }
         }
         match outcome {
             Outcome::Warning(warning) if here => {
@@ -2053,9 +2096,19 @@ impl Tool {
             _ => None,
         };
         let live = action.is_network().then(Live::default);
+        let deleting = match (&action, &approval) {
+            (Action::DeleteWorktrees { paths, .. }, Some(_)) => paths.clone(),
+            _ => Vec::new(),
+        };
+        // One worktree is named by the label already.
+        let progress = matches!(&action, Action::DeleteWorktrees { paths, .. } if paths.len() > 1)
+            .then(Progress::default);
         let mut branches = Branches::new(path.clone());
         if let Some(live) = &live {
             branches = branches.with_live(live.clone());
+        }
+        if let Some(progress) = &progress {
+            branches = branches.with_progress(progress.clone());
         }
         let worker_cancel = cancel.clone();
         let rx = worker::spawn(ctx, move || {
@@ -2071,6 +2124,8 @@ impl Tool {
             cloned: None,
             revert_from,
             live,
+            progress,
+            deleting,
         })
     }
 
@@ -2503,8 +2558,24 @@ impl Tool {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(&job.label);
-                            if ui.button("Cancel").clicked() {
+                            // A long folder name is cut, whole on hover, so *Cancel* stays in
+                            // the notification. A deletion that has started has none: it is as
+                            // good as done.
+                            let cancellable = job.deleting.is_empty();
+                            let cancel = if cancellable {
+                                button_width(ui, "Cancel")
+                            } else {
+                                0.0
+                            };
+                            let room = ui.available_width() - cancel;
+                            ui.scope(|ui| {
+                                ui.set_max_width(room.max(0.0));
+                                ui.add(egui::Label::new(&job.label).truncate());
+                                if let Some(at) = job.progress.as_ref().and_then(Progress::get) {
+                                    ui.add(egui::Label::new(progress_text(&at)).truncate());
+                                }
+                            });
+                            if cancellable && ui.button("Cancel").clicked() {
                                 job.cancel.cancel();
                             }
                         });
@@ -2822,6 +2893,9 @@ fn upstream_fields(
     for note in &merged {
         ui.label(format!("{note}."));
     }
+    for d in &warning.deletions {
+        programs_row(ui, d, warning.deletions.len() > 1);
+    }
     ui.label(if merged.len() == 1 {
         "Its changes are already upstream, so no work is lost."
     } else {
@@ -2841,6 +2915,20 @@ fn upstream_fields(
             })
         });
     show_log
+}
+
+/// The programs deleting a worktree kills, which hold something in its folder (#465):
+/// `Kills node.exe (5678), Code.exe (1234)`, or `feature-x kills …` among others not named.
+fn programs_row(ui: &mut Ui, d: &Deletion, named: bool) {
+    if d.programs.is_empty() {
+        return;
+    }
+    let programs = parterre_core::holders::list(&d.programs);
+    ui.label(if named {
+        format!("{} kills {programs}", d.name)
+    } else {
+        format!("Kills {programs}")
+    });
 }
 
 /// What the loss dialog says is lost: by each deletion, its changed files and its commits, and
@@ -2880,6 +2968,7 @@ fn loss_fields(
             ui.label("Git refused to delete it:");
             ui.label(RichText::new(refusal).monospace());
         }
+        programs_row(ui, d, false);
         if !d.files.is_empty() {
             let listed = listing_files.contains(&i);
             row(ui, &mut |ui| {
@@ -3492,6 +3581,248 @@ mod tests {
             h.shows("Delete 2 local branches") && !h.shows("Cancel")
         });
         assert!(!h.shows("Delete anyway"));
+    }
+
+    /// A group being deleted says which of it is going, next to its label (#456), with no
+    /// *Cancel* (#465).
+    #[test]
+    fn deleting_a_group_shows_which_worktree_it_is_at() {
+        use parterre_core::branches::{At, Progress};
+        let mut h = Harness::new(branches());
+        let progress = Progress::default();
+        let (_running, rx) = std::sync::mpsc::channel();
+        h.tool.job = Some(super::Job {
+            path: h.path().to_owned(),
+            label: "Delete 7 worktrees".into(),
+            opener: egui::ViewportId::ROOT,
+            cancel: Default::default(),
+            rx,
+            go_to: None,
+            cloned: None,
+            revert_from: None,
+            live: None,
+            progress: Some(progress.clone()),
+            deleting: vec![h.path().join("feature-x")],
+        });
+        // An area is sized in its first frame and shown from the next.
+        h.frame();
+        h.frame();
+        assert!(h.shows("Delete 7 worktrees") && !h.shows("Cancel"));
+        assert!(
+            !h.shows_part("/7"),
+            "nothing before the first: {:?}",
+            h.texts
+        );
+        progress.set(At {
+            n: 3,
+            of: 7,
+            name: "feature-x".into(),
+        });
+        h.frame();
+        h.frame();
+        assert!(h.shows("3/7 · feature-x"), "{:?}", h.texts);
+        let (label, at) = (h.at("Delete 7 worktrees"), h.at("3/7 · feature-x"));
+        assert!((label.y - at.y).abs() < 4.0 && at.x > label.x, "one row");
+    }
+
+    /// An approved deletion of worktrees is instant: nothing to cancel (#465).
+    #[test]
+    fn deleting_worktrees_has_no_cancel() {
+        let mut h = Harness::new(branches());
+        let (_running, rx) = std::sync::mpsc::channel();
+        h.tool.job = Some(super::Job {
+            path: h.path().to_owned(),
+            label: "Delete worktree w".into(),
+            opener: egui::ViewportId::ROOT,
+            cancel: Default::default(),
+            rx,
+            go_to: None,
+            cloned: None,
+            revert_from: None,
+            live: None,
+            progress: None,
+            deleting: vec![h.path().join("w")],
+        });
+        h.frame();
+        h.frame();
+        assert!(h.shows("Delete worktree w") && !h.shows("Cancel"));
+    }
+
+    /// The programs killed are named when the deletion then fails, as when it succeeds.
+    #[test]
+    fn the_killed_are_named_when_the_deletion_fails() {
+        use parterre_core::branches::{Attention, Error, Outcome, Report};
+        let mut h = Harness::new(branches());
+        let (send, rx) = std::sync::mpsc::channel();
+        h.tool.job = Some(super::Job {
+            path: h.path().to_owned(),
+            label: "Delete 2 worktrees".into(),
+            opener: egui::ViewportId::ROOT,
+            cancel: Default::default(),
+            rx,
+            go_to: None,
+            cloned: None,
+            revert_from: None,
+            live: None,
+            progress: None,
+            deleting: Vec::new(),
+        });
+        let report = Report {
+            attention: Some(Attention {
+                title: "Killed".into(),
+                message: "a: node.exe (5678)".into(),
+            }),
+            ..Report::default()
+        };
+        send.send(Outcome::Failed {
+            error: Error::Failed("b: it broke".into()),
+            report,
+        })
+        .unwrap();
+        h.until("both notices", |h| {
+            h.shows("Killed") && h.shows("Delete 2 worktrees")
+        });
+    }
+
+    /// A long folder name is cut to fit, so the notification stays in the window.
+    #[test]
+    fn a_long_folder_name_keeps_the_notification_in_the_window() {
+        use parterre_core::branches::{At, Progress};
+        let mut h = Harness::new(branches());
+        let progress = Progress::default();
+        progress.set(At {
+            n: 2,
+            of: 3,
+            name: "a-very-long-folder-name-".repeat(8),
+        });
+        let (_running, rx) = std::sync::mpsc::channel();
+        h.tool.job = Some(super::Job {
+            path: h.path().to_owned(),
+            label: "Delete 3 worktrees".into(),
+            opener: egui::ViewportId::ROOT,
+            cancel: Default::default(),
+            rx,
+            go_to: None,
+            cloned: None,
+            revert_from: None,
+            live: None,
+            progress: Some(progress),
+            deleting: vec![h.path().join("a")],
+        });
+        for _ in 0..3 {
+            h.frame();
+        }
+        let rect = |starts: &str| {
+            h.texts
+                .iter()
+                .find(|(t, _)| t.starts_with(starts))
+                .unwrap_or_else(|| panic!("no {starts:?}: {:?}", h.texts))
+                .1
+        };
+        let (label, at) = (rect("Delete 3 worktrees"), rect("2/3 · "));
+        // The window is 1600 wide; the notifications are at most 360, 16 from its edge.
+        assert!(label.left() > 1600.0 - 16.0 - 360.0, "{label:?}");
+        assert!(at.right() <= 1600.0 - 16.0, "{at:?}");
+        assert!((label.center().y - at.center().y).abs() < 4.0, "one row");
+    }
+
+    /// The tool counts a group it deletes, from its first worktree to its last, by folder; one
+    /// worktree, named by the label, isn't counted.
+    #[test]
+    fn deleting_from_the_tool_counts_a_group_and_not_one() {
+        use parterre_core::branches::{At, Branches, Outcome};
+        let dir = branches();
+        let others = tempfile::tempdir().unwrap();
+        let folder = |name: &str| others.path().join(name);
+        for (name, branch) in [("first", "one"), ("second", "two")] {
+            let path = folder(name).to_string_lossy().into_owned();
+            git(dir.path(), &["worktree", "add", "-q", &path, branch]);
+        }
+        let mut h = Harness::new(dir);
+        let (ctx, path) = (h.ctx.clone(), h.path().to_owned());
+        let action = |names: &[&str]| Action::DeleteWorktrees {
+            paths: names.iter().map(|n| folder(n)).collect(),
+            branches: false,
+        };
+        h.tool.run(
+            &ctx,
+            path.clone(),
+            action(&["first"]),
+            None,
+            egui::ViewportId::ROOT,
+        );
+        assert!(h.tool.job.as_ref().unwrap().progress.is_none());
+        h.until("the question", |h| h.tool.job.is_none());
+        let group = action(&["first", "second"]);
+        let approval = match Branches::new(&path).execute(group.clone(), None, &Default::default())
+        {
+            Outcome::Warning(w) => w,
+            other => panic!("{other:?}"),
+        };
+        h.tool
+            .run(&ctx, path, group, Some(approval), egui::ViewportId::ROOT);
+        let progress = h.tool.job.as_ref().unwrap().progress.clone();
+        let progress = progress.expect("a group is counted");
+        h.until("deleted", |h| h.tool.job.is_none());
+        let at = At {
+            n: 2,
+            of: 2,
+            name: "second".into(),
+        };
+        assert_eq!(progress.get(), Some(at));
+        assert!(!folder("first").exists() && !folder("second").exists());
+    }
+
+    /// The question names the programs deleting a worktree kills, and a notice names those
+    /// killed for the worktrees deleted before it was asked again (#465).
+    #[test]
+    fn the_question_names_the_programs_and_a_notice_the_killed() {
+        use parterre_core::branches::{Attention, Branches, Outcome};
+        use parterre_core::holders::Holder;
+        let dir = branches();
+        let others = tempfile::tempdir().unwrap();
+        let folder = others.path().join("busy");
+        git(
+            dir.path(),
+            &["worktree", "add", "-q", &folder.to_string_lossy(), "one"],
+        );
+        let action = Action::DeleteWorktrees {
+            paths: vec![folder],
+            branches: false,
+        };
+        let mut warning = match Branches::new(dir.path()).execute(action, None, &Default::default())
+        {
+            Outcome::Warning(w) => w,
+            other => panic!("{other:?}"),
+        };
+        warning.deletions[0].programs = vec![Holder {
+            name: "node.exe".into(),
+            id: 5678,
+        }];
+        warning.attention = Some(Attention {
+            title: "Killed".into(),
+            message: "first: Code.exe (1234)".into(),
+        });
+        let mut h = Harness::new(dir);
+        let (send, rx) = std::sync::mpsc::channel();
+        h.tool.job = Some(super::Job {
+            // The loaded repository's, as the app has it: `/private/var` on macOS, not `/var`.
+            path: h.repo.path.clone(),
+            label: "Delete worktree busy".into(),
+            opener: egui::ViewportId::ROOT,
+            cancel: Default::default(),
+            rx,
+            go_to: None,
+            cloned: None,
+            revert_from: None,
+            live: None,
+            progress: None,
+            deleting: Vec::new(),
+        });
+        send.send(Outcome::Warning(warning)).unwrap();
+        h.until("the question and the notice", |h| {
+            h.shows("Kills node.exe (5678)") && h.shows("Killed")
+        });
     }
 
     /// A failed operation's notification with `error`, placed and sized.

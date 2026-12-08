@@ -181,7 +181,10 @@ impl Harness {
     pub fn until(&mut self, what: &str, done: impl Fn(&Harness) -> bool) {
         let start = Instant::now();
         while !done(self) {
-            assert!(start.elapsed() < Duration::from_secs(20), "never: {what}");
+            if start.elapsed() >= Duration::from_secs(20) {
+                let shown: Vec<&str> = self.texts.iter().map(|(t, _)| t.as_str()).collect();
+                panic!("never: {what}; shown: {shown:?}");
+            }
             std::thread::sleep(Duration::from_millis(5));
             self.frame();
         }

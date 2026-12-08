@@ -3,15 +3,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use parterre_util::{CancelTree, StartError};
 
 use crate::git::{Config, Git, GitError, Listing};
+use crate::holders::{self, Holder};
 use crate::in_use;
 use crate::operation::{git_args, run, run_or_fail, verify_commit};
 use crate::repo::DEFAULT_ABBREV_LEN;
 use crate::text::capitalized;
+use crate::trash;
 use crate::worktree_folder::{NotRemoved, remove_left_behind, same_path_on_disk};
 use crate::{Oid, Repo};
 
@@ -234,6 +236,8 @@ pub struct Catalog {
     /// The stash entry parterre set the open worktree's changes aside in before the revert in
     /// progress there, such as `stash@{0}`.
     pub stashed_for_revert: Option<String>,
+    /// Where deleted worktrees wait to be emptied (#464).
+    common_dir: PathBuf,
     auto_setup_rebase: bool,
     ref_tips: Vec<(String, Oid)>,
     worktree_heads: Vec<(PathBuf, Oid)>,
@@ -442,6 +446,7 @@ impl Catalog {
             root,
             conflicted,
             stashed_for_revert,
+            common_dir: location.common_dir.clone(),
             auto_setup_rebase,
             ref_tips,
             worktree_heads,
@@ -988,6 +993,9 @@ pub struct Warning {
     /// Something ran before it asked, such as the worktrees git didn't refuse: the repository
     /// is not what it was. Set by [`Branches::execute`].
     pub changed: bool,
+    /// What the user must see to from what ran before it asked: the programs killed to delete
+    /// the worktrees before it (#464). Set by [`Branches::execute`].
+    pub attention: Option<Attention>,
     pub commands: Vec<Vec<String>>,
     /// The HEAD the warning was about, or, for a force push, the remote branch's tip.
     pub(crate) head: Option<Oid>,
@@ -1032,6 +1040,10 @@ pub struct Deletion {
     pub refusal: Option<String>,
     /// The worktree's local branch, which can go with it.
     pub branch: Option<WorktreeBranch>,
+    /// The programs holding something in the worktree's folder when it was asked, which
+    /// deleting it kills (#465): only one moved aside, which Windows can't while they hold
+    /// it. Not a loss: they may come and go meanwhile.
+    pub programs: Vec<Holder>,
     /// The worktree's HEAD or the branch's tip.
     pub(crate) head: Option<Oid>,
 }
@@ -1046,6 +1058,7 @@ impl Deletion {
             files: Vec::new(),
             refusal: None,
             branch: None,
+            programs: Vec::new(),
             head: Some(tip),
         }
     }
@@ -1101,11 +1114,38 @@ pub enum Outcome {
     Diverged(Box<crate::remote::Diverged>),
 }
 
+/// Which of a group an operation is at, as `3/12 · <folder>`: shared with the window showing
+/// it while the operation runs (#456).
+#[derive(Clone, Debug, Default)]
+pub struct Progress(Arc<Mutex<Option<At>>>);
+
+/// The `n`th of `of`, counted from 1, and what it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct At {
+    pub n: usize,
+    pub of: usize,
+    pub name: String,
+}
+
+impl Progress {
+    /// Where it is now; `None` before it starts.
+    pub fn get(&self) -> Option<At> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Moves it on: the operation does, as it reaches each.
+    pub fn set(&self, at: At) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Branches {
     path: PathBuf,
     /// Where the network commands' output goes as it comes.
     live: Option<crate::remote::Live>,
+    /// Which worktree of a group is being deleted.
+    progress: Option<Progress>,
 }
 
 impl Branches {
@@ -1113,11 +1153,17 @@ impl Branches {
         Self {
             path: path.into(),
             live: None,
+            progress: None,
         }
     }
 
     pub fn with_live(mut self, live: crate::remote::Live) -> Self {
         self.live = Some(live);
+        self
+    }
+
+    pub fn with_progress(mut self, progress: Progress) -> Self {
+        self.progress = Some(progress);
         self
     }
 
@@ -1244,6 +1290,7 @@ impl Branches {
         match self.execute_inner(&action, approval, cancel, &mut report) {
             Ok(Some(mut warning)) => {
                 warning.changed = !report.steps.is_empty();
+                warning.attention = report.attention.take();
                 Outcome::Warning(warning)
             }
             Ok(None) => Outcome::Done(report),
@@ -1461,6 +1508,7 @@ impl Branches {
                     deletions: Vec::new(),
                     head: catalog.head,
                     changed: false,
+                    attention: None,
                     commands,
                 }));
             }
@@ -1560,11 +1608,26 @@ impl Branches {
         };
         let git = Git::new(&self.path);
         let worktrees = find_worktrees(catalog, paths)?;
-        let deletions = worktree_losses(&git, catalog, &worktrees)?;
+        let (deletions, programs) = std::thread::scope(|s| {
+            // Who would be killed, looked for while the losses are, only for the question.
+            let programs = approval
+                .is_none()
+                .then(|| s.spawn(|| programs_of(catalog, &worktrees)));
+            let deletions = worktree_losses(&git, catalog, &worktrees);
+            (deletions, programs.map(|p| p.join().expect("holders")))
+        });
+        let mut deletions = deletions?;
         let commits = worktree_commits(&deletions, branches);
         let approved = approval.filter(|w| {
             w.action == *action && w.commits == commits && same_losses(&w.deletions, &deletions)
         });
+        if approved.is_none() {
+            // An approval out of date asks again, naming them as the first question did.
+            let programs = programs.unwrap_or_else(|| programs_of(catalog, &worktrees));
+            for (d, found) in deletions.iter_mut().zip(programs) {
+                d.programs = found;
+            }
+        }
         let Some(approved) = approved else {
             return Ok(Some(Warning {
                 action: action.clone(),
@@ -1572,6 +1635,7 @@ impl Branches {
                 head: catalog.head,
                 repo: None,
                 changed: false,
+                attention: None,
                 commands: worktree_commands(&deletions, branches),
                 deletions,
                 commits,
@@ -1580,9 +1644,15 @@ impl Branches {
         let mut refused = Vec::new();
         let mut gone = Vec::new();
         let mut failure = None;
-        for (wt, approved) in worktrees.iter().zip(&approved.deletions) {
-            let force = !approved.files.is_empty() || approved.refusal.is_some();
-            match self.remove_worktree(&git, wt, force, cancel, report) {
+        for (i, (wt, approved)) in worktrees.iter().zip(&approved.deletions).enumerate() {
+            if let Some(progress) = &self.progress {
+                progress.set(At {
+                    n: i + 1,
+                    of: worktrees.len(),
+                    name: wt.name(),
+                });
+            }
+            match self.remove_worktree(&git, catalog, wt, approved, cancel, report) {
                 Ok(Removal::Gone) => {
                     if let Some(b) = approved.branch.as_ref().filter(|_| branches) {
                         gone.push(BranchTip {
@@ -1591,7 +1661,8 @@ impl Branches {
                         });
                     }
                 }
-                Ok(Removal::Refused(output)) => refused.push((wt.path.clone(), output)),
+                Ok(Removal::Refused(output)) => refused.push((wt.path.clone(), Some(output))),
+                Ok(Removal::Changed) => refused.push((wt.path.clone(), None)),
                 Err(error) => {
                     failure = Some(error);
                     break;
@@ -1668,7 +1739,7 @@ impl Branches {
         &self,
         git: &Git,
         branches: bool,
-        refused: Vec<(PathBuf, String)>,
+        refused: Vec<(PathBuf, Option<String>)>,
     ) -> Result<Option<Warning>, Error> {
         // Git refused although nothing was found at risk: it changed since, or git knows of
         // something parterre doesn't (submodules). Ask again, with what's at risk now.
@@ -1676,8 +1747,11 @@ impl Branches {
         let paths: Vec<PathBuf> = refused.iter().map(|(p, _)| p.clone()).collect();
         let worktrees = find_worktrees(&after, &paths)?;
         let mut deletions = worktree_losses(git, &after, &worktrees)?;
+        for (d, found) in deletions.iter_mut().zip(programs_of(&after, &worktrees)) {
+            d.programs = found;
+        }
         for (d, (_, output)) in deletions.iter_mut().zip(refused) {
-            d.refusal = Some(output);
+            d.refusal = output;
         }
         Ok(Some(Warning {
             action: Action::DeleteWorktrees { paths, branches },
@@ -1685,27 +1759,56 @@ impl Branches {
             head: after.head,
             repo: None,
             changed: false,
+            attention: None,
             commands: worktree_commands(&deletions, branches),
             commits: worktree_commits(&deletions, branches),
             deletions,
         }))
     }
 
-    /// Removes one approved worktree: gone, refused by git with what it said, or failed.
+    /// Removes one approved worktree: gone, refused by git with what it said, or failed. Its
+    /// folder is moved aside first when it can be, for git to find it gone and the files to go
+    /// in the background (#464).
     fn remove_worktree(
         &self,
         git: &Git,
+        catalog: &Catalog,
         wt: &Worktree,
-        force: bool,
+        approved: &Deletion,
         cancel: &CancelTree,
         report: &mut Report,
     ) -> Result<Removal, Error> {
+        // Nothing is moved, and no program killed, once cancelled.
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let force = !approved.files.is_empty() || approved.refusal.is_some();
+        let moved = match move_aside(catalog, wt, &approved.files, force, report) {
+            Aside::Changed => return Ok(Removal::Changed),
+            Aside::Moved(moved) => Some(moved),
+            Aside::Left => None,
+        };
         let removed = run(
             git,
             worktree_remove_command(&wt.path, force),
             cancel,
             report,
-        )?;
+        );
+        if let Some(Moved { to, admin }) = moved {
+            // Git let go of it, whatever else it said: the worktree is gone.
+            if matches!(admin.try_exists(), Ok(false)) {
+                trash::empty_in_background(&catalog.common_dir);
+                return Ok(Removal::Gone);
+            }
+            // Git kept it: the folder goes back, for what follows to say why.
+            if let Err(error) = trash::put_back(&to, &wt.path) {
+                return Err(Error::Failed(format!(
+                    "The worktree's folder couldn't be put back from {}: {error}",
+                    to.display()
+                )));
+            }
+        }
+        let removed = removed?;
         let output = report.last_output();
         let after = Catalog::load(&self.path)?;
         let registered = after
@@ -1758,11 +1861,196 @@ impl Branches {
     }
 }
 
+/// A worktree's folder in the trash, and the administrative folder that is there for as long
+/// as git has the worktree.
+struct Moved {
+    to: PathBuf,
+    admin: PathBuf,
+}
+
+/// The administrative folder of `wt` when its folder can be moved aside: not one that is
+/// locked, has a `.gitmodules`, is a link, holds another worktree, which would go with it, or
+/// is on another volume than the git folder, where a rename can't take it: one refused as held
+/// there would have its holders killed for nothing, unnamed in the question.
+/// The trash keeps what git still has by that folder, named in the worktree's `.git`.
+fn movable(catalog: &Catalog, wt: &Worktree) -> Option<PathBuf> {
+    let link = std::fs::symlink_metadata(&wt.path).map_or(true, |m| m.file_type().is_symlink());
+    if wt.main || wt.locked.is_some() || link || wt.path.join(".gitmodules").exists() {
+        return None;
+    }
+    let folder = on_disk(&wt.path);
+    let holds = |other: &Path| {
+        let inside = |o: &Path, f: &Path| o != f && o.starts_with(f);
+        inside(other, &wt.path) || inside(&on_disk(other), &folder)
+    };
+    let others = catalog.worktrees.iter().map(|w| w.path.as_path());
+    if others.chain([catalog.main.as_path()]).any(holds) {
+        return None;
+    }
+    if !holders::same_volume(&folder, &on_disk(&catalog.common_dir)) {
+        return None;
+    }
+    let id = trash::admin_of(&wt.path)?.file_name()?.to_owned();
+    let admin = catalog.common_dir.join("worktrees").join(id);
+    admin.is_dir().then_some(admin)
+}
+
+fn on_disk(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// What [`move_aside`] did.
+enum Aside {
+    Moved(Moved),
+    /// For git to delete in place, or refuse.
+    Left,
+    /// Left, and not for git: a file changed that wasn't approved.
+    Changed,
+}
+
+/// Moves `wt`'s folder into the trash when it is [`movable`] and git would delete it all the
+/// same: with no file changed but the `approved` ones, and, unless `force`d, no submodule,
+/// which git refuses; a forced one with a checked-out gitlink goes as
+/// `git worktree remove --force` deletes it. Windows renames no folder something holds:
+/// parterre leaves it if it is its own current folder, a refusal is tried again briefly, as a
+/// scanner lets go, then the programs holding it are killed and named in `report`.
+fn move_aside(
+    catalog: &Catalog,
+    wt: &Worktree,
+    approved: &[String],
+    force: bool,
+    report: &mut Report,
+) -> Aside {
+    let Some(admin) = movable(catalog, wt) else {
+        return Aside::Left;
+    };
+    // A file changed that wasn't approved is asked about, never left to git: under
+    // `status.showUntrackedFiles=no` an unforced `git worktree remove` takes an untracked one
+    // unseen. In a group, one may be written while the worktrees before it are deleted. One
+    // approved and clean again counts for nothing: git takes a file a holder keeps it from
+    // reading as changed, until the holder is gone.
+    let look = || {
+        let changed = uncommitted_files(&wt.path)
+            .map_or(true, |now| now.iter().any(|f| !approved.contains(f)));
+        if changed {
+            Some(Aside::Changed)
+        } else if !force && submodule_in(&wt.path, &admin) {
+            Some(Aside::Left)
+        } else {
+            None
+        }
+    };
+    if let Some(stop) = look() {
+        return stop;
+    }
+    let common_dir = &catalog.common_dir;
+    // Started in it, parterre holds it as its current folder: it goes where nothing is deleted,
+    // and that no deletion ever moves.
+    if std::env::current_dir().is_ok_and(|cwd| on_disk(&cwd).starts_with(on_disk(&wt.path))) {
+        let _ = std::env::set_current_dir(std::env::temp_dir());
+    }
+    let moved = |to| Moved {
+        to,
+        admin: admin.clone(),
+    };
+    // What holds the folder may write in it while it is waited for and killed: looked at
+    // again before the kill, and after it, when nothing killed writes any more, as git would
+    // just before deleting. Not before each brief retry: `git status` of a large worktree
+    // takes seconds.
+    for _ in 0..10 {
+        match trash::move_aside(&wt.path, common_dir) {
+            Ok(to) => return Aside::Moved(moved(to)),
+            Err(error) if !held(&error) => return Aside::Left,
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+    if let Some(stop) = look() {
+        return stop;
+    }
+    // Looked at after the kill even when nothing was killed: a holder that ended by itself
+    // meanwhile may have written first.
+    let killed = holders::kill(&wt.path);
+    if !killed.is_empty() {
+        note_killed(report, &wt.name(), &killed);
+    }
+    if let Some(stop) = look() {
+        return stop;
+    }
+    match trash::move_aside(&wt.path, common_dir) {
+        Ok(to) => Aside::Moved(moved(to)),
+        Err(_) => Aside::Left,
+    }
+}
+
+/// Whether the worktree in `folder` has a submodule, which `git worktree remove` without
+/// `--force` refuses: checked out, or with its repository in the worktree's `admin` folder.
+fn submodule_in(folder: &Path, admin: &Path) -> bool {
+    if admin.join("modules").exists() {
+        return true;
+    }
+    let git = Git::new(folder);
+    let Ok(index) = git.run(&["ls-files", "--stage", "-z"]) else {
+        return true;
+    };
+    index
+        .split('\0')
+        .filter_map(|entry| entry.strip_prefix("160000 "))
+        .filter_map(|entry| entry.split_once('\t'))
+        // A name git gave in bytes that aren't UTF-8 can't be looked up as it was read: one
+        // git would refuse.
+        .any(|(_, path)| path.contains('\u{FFFD}') || folder.join(path).join(".git").exists())
+}
+
+/// For each of `worktrees`, the programs deleting it kills: those holding something in its
+/// folder, when it is [`movable`]. Git deletes the others in place, and kills nothing.
+fn programs_of(catalog: &Catalog, worktrees: &[&Worktree]) -> Vec<Vec<Holder>> {
+    let moving: Vec<&Worktree> = worktrees
+        .iter()
+        .copied()
+        .filter(|w| movable(catalog, w).is_some())
+        .collect();
+    let paths: Vec<PathBuf> = moving.iter().map(|w| w.path.clone()).collect();
+    let mut found = holders::find(&paths).into_iter();
+    worktrees
+        .iter()
+        .map(|w| {
+            let moves = moving.iter().any(|m| std::ptr::eq(*m, *w));
+            moves.then(|| found.next()).flatten().unwrap_or_default()
+        })
+        .collect()
+}
+
+/// Whether a rename failed for something holding the folder: Windows' access denied, or a
+/// sharing violation.
+fn held(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32))
+}
+
+/// `feature-x: node.exe (5678), Code.exe (1234)`, a line for each worktree.
+fn note_killed(report: &mut Report, name: &str, killed: &[Holder]) {
+    let line = format!("{name}: {}", holders::list(killed));
+    match &mut report.attention {
+        Some(attention) => {
+            attention.message.push('\n');
+            attention.message.push_str(&line);
+        }
+        None => {
+            report.attention = Some(Attention {
+                title: "Killed".into(),
+                message: line,
+            })
+        }
+    }
+}
+
 /// What became of one worktree [`Branches::remove_worktree`] removed.
 enum Removal {
     Gone,
     /// Git refused, with what it said.
     Refused(String),
+    /// A file changed that wasn't approved, since it was asked:
+    /// nothing was deleted, for the question to be asked again.
+    Changed,
 }
 
 /// The graph to show lost `commits` in, loaded with them.
@@ -1792,6 +2080,7 @@ fn branch_warning(
         deletions,
         repo: Some(repo),
         changed: false,
+        attention: None,
         commands: vec![force],
         head,
     }))
@@ -1965,6 +2254,7 @@ fn worktree_losses(
                     files,
                     refusal: None,
                     branch,
+                    programs: Vec::new(),
                     head: wt.head,
                 })
             })

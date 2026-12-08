@@ -2721,6 +2721,7 @@ dependencies = [
  "image",
  "imara-diff",
  "parterre-util",
+ "rustix 1.1.5",
  "serde",
  "serde_json",
  "tempfile",
