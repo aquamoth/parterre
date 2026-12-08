@@ -634,6 +634,55 @@ fn a_program_with_a_file_open_in_the_worktree_is_killed_but_not_named_in_the_que
     assert!(attention.message.contains(&writer), "{}", attention.message);
 }
 
+/// A program holding a worktree whose changes were approved may write more while it is waited
+/// for and killed: what it wrote isn't deleted unasked, and the question is asked again (#465).
+#[cfg(windows)]
+#[test]
+fn files_written_by_a_holder_meanwhile_stop_a_forced_deletion() {
+    use std::io::Write as _;
+
+    let (r, others, _) = repository();
+    let path = worktree(&r, others.path(), "busy", &["-b", "busy"]);
+    let action = deletion(&r, "busy");
+    let log = path.join("log").display().to_string().replace('\'', "''");
+    let late = path.join("late").display().to_string().replace('\'', "''");
+    // Holds `log`, and once told to, writes a file after another into the worktree.
+    let open = format!(
+        "$f = [IO.File]::Open('{log}', 'Create', 'Write', 'None'); 'ready'; \
+         [void][Console]::In.ReadLine(); \
+         for ($i = 0; ; $i++) {{ Set-Content -Path ('{late}-' + $i) -Value $i; Start-Sleep -Milliseconds 50 }}"
+    );
+    let mut writer = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &open])
+        .current_dir(others.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(writer.stdout.as_mut().unwrap()),
+        &mut ready,
+    )
+    .unwrap();
+    assert_eq!(ready.trim(), "ready");
+    let confirm = warning(execute(&r, action.clone(), None));
+    assert_eq!(confirm.deletions[0].files, ["log"]);
+    writeln!(writer.stdin.as_mut().unwrap(), "go").unwrap();
+    let again = warning(execute(&r, action, Some(&confirm)));
+    let _ = writer.kill();
+    let _ = writer.wait();
+    assert!(path.join("late-0").exists() && registered(&r, "busy"));
+    assert!(
+        again.deletions[0]
+            .files
+            .iter()
+            .any(|f| f.starts_with("late-")),
+        "{:?}",
+        again.deletions[0].files
+    );
+}
+
 /// A file named `NUL` goes with the rest of a worktree moved aside: by the path that names it
 /// and not the device (#449, #464).
 #[cfg(windows)]

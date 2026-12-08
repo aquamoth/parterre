@@ -1652,8 +1652,7 @@ impl Branches {
                     name: wt.name(),
                 });
             }
-            let force = !approved.files.is_empty() || approved.refusal.is_some();
-            match self.remove_worktree(&git, catalog, wt, force, cancel, report) {
+            match self.remove_worktree(&git, catalog, wt, approved, cancel, report) {
                 Ok(Removal::Gone) => {
                     if let Some(b) = approved.branch.as_ref().filter(|_| branches) {
                         gone.push(BranchTip {
@@ -1662,7 +1661,8 @@ impl Branches {
                         });
                     }
                 }
-                Ok(Removal::Refused(output)) => refused.push((wt.path.clone(), output)),
+                Ok(Removal::Refused(output)) => refused.push((wt.path.clone(), Some(output))),
+                Ok(Removal::Changed) => refused.push((wt.path.clone(), None)),
                 Err(error) => {
                     failure = Some(error);
                     break;
@@ -1739,7 +1739,7 @@ impl Branches {
         &self,
         git: &Git,
         branches: bool,
-        refused: Vec<(PathBuf, String)>,
+        refused: Vec<(PathBuf, Option<String>)>,
     ) -> Result<Option<Warning>, Error> {
         // Git refused although nothing was found at risk: it changed since, or git knows of
         // something parterre doesn't (submodules). Ask again, with what's at risk now.
@@ -1751,7 +1751,7 @@ impl Branches {
             d.programs = found;
         }
         for (d, (_, output)) in deletions.iter_mut().zip(refused) {
-            d.refusal = Some(output);
+            d.refusal = output;
         }
         Ok(Some(Warning {
             action: Action::DeleteWorktrees { paths, branches },
@@ -1774,7 +1774,7 @@ impl Branches {
         git: &Git,
         catalog: &Catalog,
         wt: &Worktree,
-        force: bool,
+        approved: &Deletion,
         cancel: &CancelTree,
         report: &mut Report,
     ) -> Result<Removal, Error> {
@@ -1782,7 +1782,12 @@ impl Branches {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let moved = move_aside(catalog, wt, force, report);
+        let force = !approved.files.is_empty() || approved.refusal.is_some();
+        let moved = match move_aside(catalog, wt, force.then_some(&approved.files), report) {
+            Aside::Changed => return Ok(Removal::Changed),
+            Aside::Moved(moved) => Some(moved),
+            Aside::Left => None,
+        };
         let removed = run(
             git,
             worktree_remove_command(&wt.path, force),
@@ -1901,10 +1906,28 @@ fn on_disk(path: &Path) -> PathBuf {
 /// parterre leaves it if it is its own current folder, a refusal is tried again briefly, as a
 /// scanner lets go, then the programs holding it are killed and named in `report`. `None`
 /// when it stays, for git to delete in place.
-fn move_aside(catalog: &Catalog, wt: &Worktree, force: bool, report: &mut Report) -> Option<Moved> {
-    let admin = movable(catalog, wt)?;
-    if !force && git_would_refuse(&wt.path, &admin) {
-        return None;
+/// What [`move_aside`] did.
+enum Aside {
+    Moved(Moved),
+    /// For git to delete in place, or refuse.
+    Left,
+    /// Left: a forced one found other files changed than were approved.
+    Changed,
+}
+
+/// Moves `wt`'s folder into the trash, when it can be: killing what holds it, once it was
+/// clean, or changed in only the `forced` files approved.
+fn move_aside(
+    catalog: &Catalog,
+    wt: &Worktree,
+    forced: Option<&Vec<String>>,
+    report: &mut Report,
+) -> Aside {
+    let Some(admin) = movable(catalog, wt) else {
+        return Aside::Left;
+    };
+    if forced.is_none() && git_would_refuse(&wt.path, &admin) {
+        return Aside::Left;
     }
     let common_dir = &catalog.common_dir;
     // Started in it, parterre holds it as its current folder: it goes where nothing is deleted,
@@ -1916,31 +1939,44 @@ fn move_aside(catalog: &Catalog, wt: &Worktree, force: bool, report: &mut Report
         to,
         admin: admin.clone(),
     };
-    // What holds the folder may write in it while it is waited for and killed: an unforced
-    // deletion looks again before the kill, and after it, when nothing killed writes any more,
-    // as git would just before deleting. A file found keeps the folder, for git to refuse and
-    // the question to be asked again. Not before each brief retry: `git status` of a large
+    // What holds the folder may write in it while it is waited for and killed: the deletion
+    // looks again before the kill, and after it, when nothing killed writes any more, as git
+    // would just before deleting. A file found keeps the folder: for git to refuse an
+    // unforced one, and a forced one with other files than were approved isn't run. Either
+    // way the question is asked again. Not before each brief retry: `git status` of a large
     // worktree takes seconds.
-    let clean = || force || !git_would_refuse(&wt.path, &admin);
+    let unchanged = || match forced {
+        Some(approved) => {
+            if uncommitted_files(&wt.path).is_ok_and(|now| now == *approved) {
+                None
+            } else {
+                Some(Aside::Changed)
+            }
+        }
+        None => git_would_refuse(&wt.path, &admin).then_some(Aside::Left),
+    };
     for _ in 0..10 {
         match trash::move_aside(&wt.path, common_dir) {
-            Ok(to) => return Some(moved(to)),
-            Err(error) if !held(&error) => return None,
+            Ok(to) => return Aside::Moved(moved(to)),
+            Err(error) if !held(&error) => return Aside::Left,
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
         }
     }
-    if !clean() {
-        return None;
+    if let Some(changed) = unchanged() {
+        return changed;
     }
     let killed = holders::kill(&wt.path);
     if killed.is_empty() {
-        return None;
+        return Aside::Left;
     }
     note_killed(report, &wt.name(), &killed);
-    if !clean() {
-        return None;
+    if let Some(changed) = unchanged() {
+        return changed;
     }
-    trash::move_aside(&wt.path, common_dir).ok().map(moved)
+    match trash::move_aside(&wt.path, common_dir) {
+        Ok(to) => Aside::Moved(moved(to)),
+        Err(_) => Aside::Left,
+    }
 }
 
 /// Whether `git worktree remove` without `--force` refuses the worktree in `folder`: for a
@@ -2013,6 +2049,9 @@ enum Removal {
     Gone,
     /// Git refused, with what it said.
     Refused(String),
+    /// A forced one found files other than those approved while waiting on what held it:
+    /// nothing was deleted, for the question to be asked again.
+    Changed,
 }
 
 /// The graph to show lost `commits` in, loaded with them.
