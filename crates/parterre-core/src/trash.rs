@@ -477,9 +477,9 @@ fn let_owner_in<P: rustix::path::Arg + Copy>(parent: &std::os::fd::OwnedFd, name
     }
 }
 
-/// Clears the read-only flag of every file in `root`: the standard library deletes one as it
-/// is where the drive can, not on FAT or exFAT, which have no links to be led elsewhere by.
-/// One met elsewhere is left.
+/// Clears the read-only flag of every file and folder in `root`: the standard library deletes
+/// one as it is where the drive can, not on FAT or exFAT, which have no links to be led
+/// elsewhere by. One met elsewhere is left.
 #[cfg(windows)]
 fn writable(root: &Path) {
     // Only drives without hard links: elsewhere a read-only file's flag may be shared by a
@@ -491,8 +491,21 @@ fn writable(root: &Path) {
     }) {
         return;
     }
+    // A folder's flag too: FAT deletes no read-only folder either.
+    let clear = |path: &Path| {
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && !meta.file_type().is_symlink()
+            && meta.permissions().readonly()
+        {
+            let mut permissions = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            let _ = std::fs::set_permissions(path, permissions);
+        }
+    };
     let mut folders = vec![root.to_owned()];
     while let Some(folder) = folders.pop() {
+        clear(&folder);
         let Ok(entries) = std::fs::read_dir(&folder) else {
             continue;
         };
@@ -505,13 +518,8 @@ fn writable(root: &Path) {
             }
             if kind.is_dir() {
                 folders.push(entry.path());
-            } else if let Ok(meta) = entry.metadata()
-                && meta.permissions().readonly()
-            {
-                let mut permissions = meta.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                permissions.set_readonly(false);
-                let _ = std::fs::set_permissions(entry.path(), permissions);
+            } else {
+                clear(&entry.path());
             }
         }
     }
