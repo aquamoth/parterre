@@ -113,19 +113,11 @@ fn moved_aside(r: &TestRepo, held: std::fs::File, name: &str, each: impl Fn(&Pat
     let file_name = entry.file_name().unwrap().to_string_lossy().into_owned();
     assert!(file_name.starts_with(&format!("{name}-")), "{file_name}");
     each(&entry);
+    // Unlocked first: a git another test starts meanwhile has a copy of the lock until it runs.
+    held.unlock().unwrap();
     drop(held);
-    // A git another test starts meanwhile may hold a copy of the lock a moment, until it runs:
-    // emptied again until the trash is gone.
-    let trash = common.join("parterre-trash");
-    let emptied = (0..200).any(|_| {
-        parterre_core::trash::empty_now(&common);
-        let gone = !trash.exists();
-        if !gone {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        gone
-    });
-    assert!(emptied, "the trash is emptied");
+    parterre_core::trash::empty_now(&common);
+    assert!(trash_emptied(r), "the trash is emptied");
 }
 
 /// The worktree's path as the catalogue lists it, as the menus pass it on.

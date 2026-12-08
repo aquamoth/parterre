@@ -75,11 +75,8 @@ fn own_folder(common_dir: &Path) -> Option<PathBuf> {
 /// Fails, leaving it where it was, when another volume or a program holding something in it
 /// stands in the way.
 pub(crate) fn move_aside(path: &Path, common_dir: &Path) -> io::Result<PathBuf> {
+    made(common_dir)?;
     let trash = folder(common_dir);
-    std::fs::create_dir_all(&trash)?;
-    if own_folder(common_dir).is_none() {
-        return Err(io::Error::other("the trash is a link"));
-    }
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -97,18 +94,30 @@ pub(crate) fn move_aside(path: &Path, common_dir: &Path) -> io::Result<PathBuf> 
 }
 
 fn rename_into(path: &Path, to: &Path, common_dir: &Path) -> io::Result<()> {
-    let trash = folder(common_dir);
     match std::fs::rename(path, to) {
         // The trash was emptied, and deleted, just then.
         Err(e) if e.kind() == io::ErrorKind::NotFound && path.exists() => {
-            std::fs::create_dir_all(&trash)?;
-            if own_folder(common_dir).is_none() {
-                return Err(io::Error::other("the trash is a link"));
-            }
+            made(common_dir)?;
             std::fs::rename(path, to)
         }
         other => other,
     }
+}
+
+/// Makes `common_dir`'s trash, unless it is a link: again when an emptier deleted it, empty,
+/// just as it was made.
+fn made(common_dir: &Path) -> io::Result<()> {
+    let trash = folder(common_dir);
+    for _ in 0..3 {
+        std::fs::create_dir_all(&trash)?;
+        match std::fs::symlink_metadata(&trash) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => return Ok(()),
+            Ok(_) => return Err(io::Error::other("the trash is a link")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("the trash was deleted as it was made"))
 }
 
 /// Puts back what [`move_aside`] moved, when git would not let go of it after all.
@@ -229,20 +238,15 @@ pub fn empty_now(common_dir: &Path) {
         if let Some(trash) = own_folder(common_dir) {
             let _ = std::fs::remove_dir(trash);
         }
+        // Unlocked first: a program this process starts has a copy of every file it has open
+        // until it runs, and a lock only closed would be held by it a moment longer.
+        let _ = lock.unlock();
         drop(lock);
         // Only looked at: renaming is for whoever holds the lock.
         if fresh(&mut stuck, false).is_empty() {
             return;
         }
-        // Another emptier holds it, or for a moment a program this process starts, which has a
-        // copy of every file it has open until it runs: tried again a little first.
-        let again = (0..10).find_map(|_| {
-            claim(common_dir).or_else(|| {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                None
-            })
-        });
-        match again {
+        match claim(common_dir) {
             Some(again) => lock = again,
             None => return,
         }
