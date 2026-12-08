@@ -1942,12 +1942,14 @@ fn move_aside(
     // What holds the folder may write in it while it is waited for and killed: the deletion
     // looks again before the kill, and after it, when nothing killed writes any more, as git
     // would just before deleting. A file found keeps the folder: for git to refuse an
-    // unforced one, and a forced one with other files than were approved isn't run. Either
-    // way the question is asked again. Not before each brief retry: `git status` of a large
-    // worktree takes seconds.
+    // unforced one, and a forced one with a file changed that wasn't approved isn't run.
+    // Either way the question is asked again. One approved and clean again counts for
+    // nothing: git takes a file a holder keeps it from reading as changed, until the holder
+    // is gone. Not before each brief retry: `git status` of a large worktree takes seconds.
     let unchanged = || match forced {
         Some(approved) => {
-            if uncommitted_files(&wt.path).is_ok_and(|now| now == *approved) {
+            if uncommitted_files(&wt.path).is_ok_and(|now| now.iter().all(|f| approved.contains(f)))
+            {
                 None
             } else {
                 Some(Aside::Changed)
