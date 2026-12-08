@@ -182,6 +182,7 @@ mod windows {
             len: *mut u32,
         ) -> i32;
         fn CancelSynchronousIo(thread: HANDLE) -> i32;
+        fn QueryDosDeviceW(device: *const u16, target: *mut u16, max: u32) -> u32;
         fn ReadProcessMemory(
             process: HANDLE,
             address: *const c_void,
@@ -460,12 +461,26 @@ mod windows {
         let Some(drive) = bare.get(..2).filter(|d| d.ends_with(':')) else {
             return path.to_owned();
         };
-        let root = drives.entry(drive.to_ascii_uppercase()).or_insert_with(|| {
-            std::fs::canonicalize(format!(r"{drive}\"))
-                .map(|r| r.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| format!(r"{drive}\"))
-        });
+        let root = drives
+            .entry(drive.to_ascii_uppercase())
+            .or_insert_with(|| substituted(drive).unwrap_or_else(|| format!(r"{drive}\")));
         format!("{}{}", root.trim_end_matches('\\'), &bare[2..])
+    }
+
+    /// The folder `drive`, `X:`, stands for when `subst` made it: from the system's names for
+    /// devices, which a network drive gone away doesn't keep it waiting on, as a look on disk
+    /// would.
+    fn substituted(drive: &str) -> Option<String> {
+        let name: Vec<u16> = drive.encode_utf16().chain([0]).collect();
+        let mut target = vec![0u16; 1024];
+        // SAFETY: `name` ends in a nul; `target` holds as many characters as it says.
+        let len =
+            unsafe { QueryDosDeviceW(name.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+        if len == 0 {
+            return None;
+        }
+        // Several names, each ending in a nul: the first is the one in use.
+        text(&target).strip_prefix(r"\??\").map(str::to_owned)
     }
 
     /// Every process's id.

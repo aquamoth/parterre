@@ -1911,7 +1911,14 @@ fn move_aside(catalog: &Catalog, wt: &Worktree, force: bool, report: &mut Report
         to,
         admin: admin.clone(),
     };
-    for _ in 0..10 {
+    // What holds the folder may write in it while it is waited for and killed: an unforced
+    // deletion looks again before each try after the first, as git would just before deleting.
+    // A file found keeps the folder, for git to refuse and the question to be asked again.
+    let clean = || force || !git_would_refuse(&wt.path, &admin);
+    for attempt in 0..10 {
+        if attempt > 0 && !clean() {
+            return None;
+        }
         match trash::move_aside(&wt.path, common_dir) {
             Ok(to) => return Some(moved(to)),
             Err(error) if !held(&error) => return None,
@@ -1923,6 +1930,9 @@ fn move_aside(catalog: &Catalog, wt: &Worktree, force: bool, report: &mut Report
         return None;
     }
     note_killed(report, &wt.name(), &killed);
+    if !clean() {
+        return None;
+    }
     trash::move_aside(&wt.path, common_dir).ok().map(moved)
 }
 

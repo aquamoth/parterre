@@ -301,9 +301,9 @@ fn empty(common_dir: &Path, found: Vec<PathBuf>) -> Vec<PathBuf> {
     for path in &found {
         delete_tree(path);
         // A folder without write permission keeps what's in it: `rm -rf`'s too, which a
-        // read-only module cache, Go's say, needs. Its owner may write it.
+        // read-only module cache, Go's say, needs. Its owner may write it. On Windows, a
+        // read-only file on a drive that can't delete one as it is, FAT's or exFAT's.
         if std::fs::symlink_metadata(path).is_ok() {
-            #[cfg(unix)]
             writable(path);
             let _ = std::fs::remove_dir_all(path);
         }
@@ -361,6 +361,37 @@ fn writable(root: &Path) {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     if let Ok(folder) = rustix::fs::openat(CWD, root, flags, Mode::empty()) {
         writable_in(&folder, flags);
+    }
+}
+
+/// Clears the read-only flag of every file in `root`: the standard library deletes one as it
+/// is where the drive can, not on FAT or exFAT, which have no links to be led elsewhere by.
+/// One met elsewhere is left.
+#[cfg(windows)]
+fn writable(root: &Path) {
+    let mut folders = vec![root.to_owned()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                folders.push(entry.path());
+            } else if let Ok(meta) = entry.metadata()
+                && meta.permissions().readonly()
+            {
+                let mut permissions = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                permissions.set_readonly(false);
+                let _ = std::fs::set_permissions(entry.path(), permissions);
+            }
+        }
     }
 }
 
