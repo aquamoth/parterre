@@ -15,9 +15,15 @@ const GB: u64 = MB * 1024;
 /// Once `cancel` is cancelled it stops before the next folder, failing as `Interrupted`.
 pub fn size_on_disk(dir: &Path, skip: &[PathBuf], cancel: &Cancel) -> io::Result<u64> {
     let root = dir.canonicalize()?;
+    // One not there yet may be made while the walk goes on: by its folder's place on disk.
+    let on_disk = |p: &PathBuf| {
+        p.canonicalize()
+            .ok()
+            .or_else(|| Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?)))
+    };
     let skip: Vec<PathBuf> = skip
         .iter()
-        .filter_map(|p| p.canonicalize().ok())
+        .filter_map(on_disk)
         .filter(|p| *p != root)
         .collect();
     let mut total = 0;

@@ -1864,7 +1864,9 @@ struct Moved {
 }
 
 /// The administrative folder of `wt` when its folder can be moved aside: not one that is
-/// locked, has a `.gitmodules`, is a link, or holds another worktree, which would go with it.
+/// locked, has a `.gitmodules`, is a link, holds another worktree, which would go with it, or
+/// is on another volume than the git folder, where a rename can't take it: one refused as held
+/// there would have its holders killed for nothing, unnamed in the question.
 /// The trash keeps what git still has by that folder, named in the worktree's `.git`.
 fn movable(catalog: &Catalog, wt: &Worktree) -> Option<PathBuf> {
     let link = std::fs::symlink_metadata(&wt.path).map_or(true, |m| m.file_type().is_symlink());
@@ -1878,6 +1880,9 @@ fn movable(catalog: &Catalog, wt: &Worktree) -> Option<PathBuf> {
     };
     let others = catalog.worktrees.iter().map(|w| w.path.as_path());
     if others.chain([catalog.main.as_path()]).any(holds) {
+        return None;
+    }
+    if !holders::same_volume(&folder, &on_disk(&catalog.common_dir)) {
         return None;
     }
     let id = trash::admin_of(&wt.path)?.file_name()?.to_owned();
@@ -1960,14 +1965,12 @@ fn git_would_refuse(folder: &Path, admin: &Path) -> bool {
 }
 
 /// For each of `worktrees`, the programs deleting it kills: those holding something in its
-/// folder, when it is [`movable`] into the trash, on the volume of the repository's git folder.
-/// Git deletes the others in place, and kills nothing.
+/// folder, when it is [`movable`]. Git deletes the others in place, and kills nothing.
 fn programs_of(catalog: &Catalog, worktrees: &[&Worktree]) -> Vec<Vec<Holder>> {
     let moving: Vec<&Worktree> = worktrees
         .iter()
         .copied()
         .filter(|w| movable(catalog, w).is_some())
-        .filter(|w| holders::same_volume(&w.path, &catalog.common_dir))
         .collect();
     let paths: Vec<PathBuf> = moving.iter().map(|w| w.path.clone()).collect();
     let mut found = holders::find(&paths).into_iter();

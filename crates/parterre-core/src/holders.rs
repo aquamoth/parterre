@@ -29,8 +29,9 @@ pub(crate) fn find(folders: &[PathBuf]) -> Vec<Vec<Holder>> {
     vec![Vec::new(); folders.len()]
 }
 
-/// Whether `a` and `b` are on one volume, as a folder must be to be renamed into the other's:
-/// where the programs holding it are killed. Taken to be when it can't be told.
+/// Whether `a` and `b`, as they are on disk (a `subst` drive's by the folder it stands for), are
+/// on one volume, as a folder must be to be renamed into the other's. Taken to be when it can't
+/// be told.
 #[cfg(windows)]
 pub(crate) fn same_volume(a: &Path, b: &Path) -> bool {
     match (windows::volume(a), windows::volume(b)) {
@@ -504,12 +505,12 @@ mod windows {
     /// The folder the volume `path` is on is mounted at: `C:\`, or a folder another is mounted
     /// in.
     pub fn volume(path: &Path) -> Option<String> {
-        let wide: Vec<u16> = path
-            .to_string_lossy()
-            .replace('/', "\\")
-            .encode_utf16()
-            .chain([0])
-            .collect();
+        let given = path.to_string_lossy().replace('/', "\\");
+        let bare = match given.strip_prefix(r"\\?\UNC\") {
+            Some(share) => format!(r"\\{share}"),
+            None => given.strip_prefix(r"\\?\").unwrap_or(&given).to_owned(),
+        };
+        let wide: Vec<u16> = bare.encode_utf16().chain([0]).collect();
         let mut volume = vec![0u16; 1024];
         // SAFETY: `wide` ends in a nul; `volume` holds as many characters as it says.
         let found =
