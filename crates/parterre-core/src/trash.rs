@@ -303,8 +303,11 @@ fn empty(common_dir: &Path, found: Vec<PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Deletes `root` and everything in it on [`THREADS`] threads, never following a link or a
-/// junction: one is deleted itself. What can't be deleted is left.
+/// Deletes `root` and everything in it, never following a link or a junction: one is deleted
+/// itself. [`THREADS`] threads take what `root` holds, each deleted whole by the standard
+/// library, which opens each folder by the one it is in and refuses a link put in its place
+/// meanwhile, as a program still at work in the folder may (a package manager's say). A walk
+/// by paths would delete what the link points to. What can't be deleted is left.
 pub(crate) fn delete_tree(root: &Path) {
     let Ok(meta) = std::fs::symlink_metadata(root) else {
         return;
@@ -313,53 +316,28 @@ pub(crate) fn delete_tree(root: &Path) {
         let _ = remove_entry(root, &meta.file_type());
         return;
     }
-    let queue = Queue {
-        work: Mutex::new((vec![root.to_owned()], 0)),
-        ready: std::sync::Condvar::new(),
-    };
-    let folders = Mutex::new(vec![(0, root.to_owned())]);
-    let depth_of = |p: &Path| p.components().count();
+    let held: Vec<PathBuf> = std::fs::read_dir(root)
+        .map(|entries| entries.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
-        for _ in 0..THREADS {
+        for _ in 0..THREADS.min(held.len()) {
             s.spawn(|| {
-                while let Some(folder) = queue.take() {
-                    let mut found = Vec::new();
-                    if let Ok(entries) = std::fs::read_dir(&folder) {
-                        for entry in entries.flatten() {
-                            let path = entry.path();
-                            match entry.file_type() {
-                                Ok(t) if t.is_dir() && !t.is_symlink() => found.push(path),
-                                Ok(t) => {
-                                    let _ = remove_entry(&path, &t);
-                                }
-                                Err(_) => {}
-                            }
-                        }
+                while let Some(path) = held.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let Ok(meta) = std::fs::symlink_metadata(path) else {
+                        continue;
+                    };
+                    if meta.is_dir() && !meta.file_type().is_symlink() {
+                        // A link put here since is deleted itself.
+                        let _ = std::fs::remove_dir_all(path);
+                    } else {
+                        let _ = remove_entry(path, &meta.file_type());
                     }
-                    folders
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .extend(found.iter().map(|p| (depth_of(p), p.clone())));
-                    queue.done(found);
                 }
             });
         }
     });
-    // The folders, deepest first, a level at a time.
-    let mut folders = folders.into_inner().unwrap_or_else(|e| e.into_inner());
-    folders.sort_by_key(|f| std::cmp::Reverse(f.0));
-    for level in folders.chunk_by(|a, b| a.0 == b.0) {
-        let next = AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            for _ in 0..THREADS.min(level.len()) {
-                s.spawn(|| {
-                    while let Some((_, folder)) = level.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        let _ = std::fs::remove_dir(folder);
-                    }
-                });
-            }
-        });
-    }
+    let _ = std::fs::remove_dir(root);
 }
 
 /// A file, or a link or junction itself, never what it points to. A read-only file is made
@@ -381,39 +359,47 @@ fn remove_entry(path: &Path, kind: &std::fs::FileType) -> io::Result<()> {
     }
 }
 
-/// Folders to list, and how many threads are listing one: done when both are none.
-struct Queue {
-    work: Mutex<(Vec<PathBuf>, usize)>,
-    ready: std::sync::Condvar,
-}
-
-impl Queue {
-    fn take(&self) -> Option<PathBuf> {
-        let mut work = self.work.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if let Some(folder) = work.0.pop() {
-                work.1 += 1;
-                return Some(folder);
-            }
-            if work.1 == 0 {
-                self.ready.notify_all();
-                return None;
-            }
-            work = self.ready.wait(work).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    fn done(&self, found: Vec<PathBuf>) {
-        let mut work = self.work.lock().unwrap_or_else(|e| e.into_inner());
-        work.0.extend(found);
-        work.1 -= 1;
-        self.ready.notify_all();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder swapped for a link while the tree is deleted, as a package manager still at
+    /// work in a worktree moved aside may, gets the link deleted and not what it points to.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_swapped_for_a_link_meanwhile_keeps_what_it_points_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        for round in 0..20 {
+            let canary = outside.join(format!("canary{round}"));
+            std::fs::write(&canary, "keep").unwrap();
+            let root = dir.path().join(format!("tree{round}"));
+            let packages = root.join("node_modules");
+            for i in 0..200 {
+                std::fs::create_dir_all(packages.join(format!("p{i}/lib"))).unwrap();
+                std::fs::write(packages.join(format!("p{i}/lib/index.js")), "x").unwrap();
+            }
+            let done = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let mut i = 0;
+                    while !done.load(Ordering::Relaxed) {
+                        let package = packages.join(format!("p{}", i % 200));
+                        let aside = packages.join(format!("aside{i}"));
+                        if std::fs::rename(&package, &aside).is_ok() {
+                            let _ = std::os::unix::fs::symlink(&outside, &package);
+                        }
+                        i += 1;
+                    }
+                });
+                delete_tree(&root);
+                done.store(true, Ordering::Relaxed);
+            });
+            assert!(canary.exists(), "round {round}: the link was followed");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
 
     #[test]
     fn a_tree_is_deleted_whole() {
