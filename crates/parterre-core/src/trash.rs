@@ -77,9 +77,11 @@ fn own_folder(common_dir: &Path) -> Option<PathBuf> {
 pub(crate) fn move_aside(path: &Path, common_dir: &Path) -> io::Result<PathBuf> {
     made(common_dir)?;
     let trash = folder(common_dir);
-    let name = path
+    // Its first 64 characters: a name any longer may leave no room for `.gone`, whatever
+    // the folder's (#465).
+    let name: String = path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
+        .map(|n| n.to_string_lossy().chars().take(64).collect())
         .unwrap_or_default();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -636,6 +638,23 @@ mod tests {
         assert!(empty(&common, deletable(&common, true)).is_empty());
         let mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o444);
+    }
+
+    /// A worktree's folder name as long as a file name may be is moved aside, and its entry
+    /// still goes: named short enough to be renamed `….gone`.
+    #[test]
+    fn a_long_folder_name_is_emptied_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let common = dir.path().join(".git");
+        std::fs::create_dir(&common).unwrap();
+        let long = dir.path().join("\u{6728}".repeat(80));
+        std::fs::create_dir(&long).unwrap();
+        // Its worktree, which git let go of.
+        let gitdir = format!("gitdir: {}\n", common.join("worktrees").join("w").display());
+        std::fs::write(long.join(".git"), gitdir).unwrap();
+        move_aside(&long, &common).unwrap();
+        empty_now(&common);
+        assert!(!folder(&common).exists());
     }
 
     /// Windows: read-only flags are cleared, for a network share's sake, of folders and of files
