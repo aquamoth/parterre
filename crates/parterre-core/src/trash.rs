@@ -302,7 +302,7 @@ fn empty(common_dir: &Path, found: Vec<PathBuf>) -> Vec<PathBuf> {
         delete_tree(path);
         // A folder without write permission keeps what's in it: `rm -rf`'s too, which a
         // read-only module cache, Go's say, needs. Its owner may write it. On Windows, a
-        // read-only file on a drive that can't delete one as it is, FAT's or exFAT's.
+        // read-only file on a drive that can't delete one as it is: FAT's, exFAT's, a share's.
         if std::fs::symlink_metadata(path).is_ok() {
             writable(path);
             let _ = std::fs::remove_dir_all(path);
@@ -365,52 +365,6 @@ fn writable(root: &Path) {
     if let Ok(parent) = rustix::fs::openat(CWD, parent, flags, Mode::empty()) {
         writable_at(&parent, name);
     }
-}
-
-/// The name of the file system `path` is on: `NTFS`, `exFAT`.
-#[cfg(windows)]
-#[allow(unsafe_code)]
-fn file_system(path: &Path) -> Option<String> {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetVolumePathNameW(path: *const u16, volume: *mut u16, len: u32) -> i32;
-        fn GetVolumeInformationW(
-            root: *const u16,
-            name: *mut u16,
-            name_len: u32,
-            serial: *mut u32,
-            component_len: *mut u32,
-            flags: *mut u32,
-            file_system: *mut u16,
-            file_system_len: u32,
-        ) -> i32;
-    }
-    // As `holders` asks for a volume: without the `\\?\` prefix.
-    let given = path.to_string_lossy().replace('/', "\\");
-    let bare = match given.strip_prefix(r"\\?\UNC\") {
-        Some(share) => format!(r"\\{share}"),
-        None => given.strip_prefix(r"\\?\").unwrap_or(&given).to_owned(),
-    };
-    let wide: Vec<u16> = bare.encode_utf16().chain([0]).collect();
-    let mut volume = vec![0u16; 1024];
-    let mut file_system = vec![0u16; 64];
-    // SAFETY: `wide` ends in a nul; each buffer holds as many characters as it says, and the
-    // pointers left null are ones the call takes as not wanted.
-    let found = unsafe {
-        GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) != 0
-            && GetVolumeInformationW(
-                volume.as_ptr(),
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                file_system.as_mut_ptr(),
-                file_system.len() as u32,
-            ) != 0
-    };
-    let len = file_system.iter().position(|&c| c == 0)?;
-    found.then(|| String::from_utf16_lossy(&file_system[..len]))
 }
 
 /// [`writable`] for the folder `name` in the one open as `parent`, then each folder in it.
@@ -482,35 +436,70 @@ fn let_owner_in<P: rustix::path::Arg + Copy>(parent: &std::os::fd::OwnedFd, name
     }
 }
 
-/// Clears the read-only flag of every file and folder in `root`: the standard library deletes
-/// one as it is where the drive can, not on FAT or exFAT, which have no links to be led
-/// elsewhere by. One met elsewhere is left.
+/// Clears the read-only flag of every folder in `root`, and of every file in it no hard link
+/// elsewhere shares the flag with: the standard library deletes one as it is where the drive
+/// can, not on FAT or exFAT, or a network share. Each through the handle it is looked at by,
+/// not to be led by a link swapped in. One met elsewhere is left.
 #[cfg(windows)]
+#[allow(unsafe_code)]
 fn writable(root: &Path) {
-    // Only drives without hard links: elsewhere a read-only file's flag may be shared by a
-    // link outside the worktree, and NTFS and ReFS delete one as it is anyway.
-    if !file_system(root).is_some_and(|name| {
-        ["FAT", "FAT32", "exFAT"]
-            .iter()
-            .any(|fat| name.eq_ignore_ascii_case(fat))
-    }) {
-        return;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+    #[repr(C)]
+    struct FileInformation {
+        attributes: u32,
+        times: [u32; 6],
+        volume: u32,
+        size: [u32; 2],
+        links: u32,
+        index: [u32; 2],
     }
-    // A folder's flag too: FAT deletes no read-only folder either.
-    let clear = |path: &Path| {
-        if let Ok(meta) = std::fs::symlink_metadata(path)
-            && !meta.file_type().is_symlink()
-            && meta.permissions().readonly()
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            file: *mut std::ffi::c_void,
+            information: *mut FileInformation,
+        ) -> i32;
+    }
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    // Whether `path` is a folder to look into, and no link: a reparse point's own flag is
+    // cleared, as it is deleted itself.
+    let clear = |path: &Path, folder: bool| -> bool {
+        let Ok(file) = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        else {
+            return false;
+        };
+        // SAFETY: plain data, for which all zeroes is valid, written by the call.
+        let mut information: FileInformation = unsafe { std::mem::zeroed() };
+        // SAFETY: `file` is open; `information` is the size the call writes.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
+            return false;
+        }
+        let attributes = information.attributes;
+        if attributes & FILE_ATTRIBUTE_READONLY != 0
+            && (folder || information.links == 1)
+            && let Ok(meta) = file.metadata()
         {
             let mut permissions = meta.permissions();
             #[allow(clippy::permissions_set_readonly_false)]
             permissions.set_readonly(false);
-            let _ = std::fs::set_permissions(path, permissions);
+            let _ = file.set_permissions(permissions);
         }
+        folder && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
     };
     let mut folders = vec![root.to_owned()];
     while let Some(folder) = folders.pop() {
-        clear(&folder);
+        if !clear(&folder, true) {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&folder) else {
             continue;
         };
@@ -524,7 +513,7 @@ fn writable(root: &Path) {
             if kind.is_dir() {
                 folders.push(entry.path());
             } else {
-                clear(&entry.path());
+                clear(&entry.path(), false);
             }
         }
     }
@@ -609,6 +598,32 @@ mod tests {
         assert!(empty(&common, deletable(&common, true)).is_empty());
         let mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o444);
+    }
+
+    /// Windows: read-only flags are cleared, for a network share's sake, of folders and of files
+    /// with no other name: a hard link's flag is the other name's too, and stays.
+    #[cfg(windows)]
+    #[test]
+    fn only_a_file_without_another_name_is_made_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let read_only = |p: &Path| {
+            let mut permissions = std::fs::metadata(p).unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(p, permissions).unwrap();
+        };
+        let outside = dir.path().join("cache");
+        std::fs::write(&outside, "shared").unwrap();
+        read_only(&outside);
+        let root = dir.path().join("wt.gone");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("own"), "own").unwrap();
+        std::fs::hard_link(&outside, root.join("linked")).unwrap();
+        read_only(&root.join("sub").join("own"));
+        read_only(&root.join("sub"));
+        writable(&root);
+        let is_read_only = |p: &Path| std::fs::metadata(p).unwrap().permissions().readonly();
+        assert!(!is_read_only(&root.join("sub")) && !is_read_only(&root.join("sub").join("own")));
+        assert!(is_read_only(&outside) && is_read_only(&root.join("linked")));
     }
 
     /// A link in the folders made writable is left as it is, and what it points to too.
