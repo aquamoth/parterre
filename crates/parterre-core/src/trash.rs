@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The folder in the common git dir that moved worktrees wait in.
-const FOLDER: &str = "parterre-trash";
+pub(crate) const FOLDER: &str = "parterre-trash";
 
 /// What a folder in it git has let go of is renamed to end with, as it is deleted.
 const GONE: &str = ".gone";
@@ -214,12 +214,12 @@ pub fn empty_now(common_dir: &Path) {
     };
     // What couldn't be deleted is left for next time, not tried again and again.
     let mut stuck = Vec::new();
-    let fresh = |stuck: &[PathBuf], claimed: bool| -> Vec<PathBuf> {
-        let found = deletable(common_dir, claimed);
+    let fresh = |stuck: &mut Vec<PathBuf>, claimed: bool| -> Vec<PathBuf> {
+        let found = deletable_into(common_dir, claimed, stuck);
         found.into_iter().filter(|p| !stuck.contains(p)).collect()
     };
     loop {
-        let found = fresh(&stuck, true);
+        let found = fresh(&mut stuck, true);
         if !found.is_empty() {
             stuck.extend(empty(common_dir, found));
             continue;
@@ -231,7 +231,7 @@ pub fn empty_now(common_dir: &Path) {
         }
         drop(lock);
         // Only looked at: renaming is for whoever holds the lock.
-        if fresh(&stuck, false).is_empty() {
+        if fresh(&mut stuck, false).is_empty() {
             return;
         }
         match claim(common_dir) {
@@ -257,7 +257,14 @@ fn claim(common_dir: &Path) -> Option<File> {
 /// is `claimed`, so that what a quit or a crash leaves halfway, its `.git` gone with the rest,
 /// still goes. Windows: by the `\\?\` form of its paths, the only one that names a file called
 /// `NUL` or `CON` and not the device (#449).
+#[cfg(test)]
 fn deletable(common_dir: &Path, claimed: bool) -> Vec<PathBuf> {
+    deletable_into(common_dir, claimed, &mut Vec::new())
+}
+
+/// [`deletable`], with what couldn't be renamed added to `refused`: left for next time, not
+/// found again and again.
+fn deletable_into(common_dir: &Path, claimed: bool, refused: &mut Vec<PathBuf>) -> Vec<PathBuf> {
     let Some(trash) = own_folder(common_dir).and_then(|t| std::fs::canonicalize(t).ok()) else {
         return Vec::new();
     };
@@ -279,7 +286,10 @@ fn deletable(common_dir: &Path, claimed: bool) -> Vec<PathBuf> {
                 return Some(path);
             }
             let gone = trash.join(format!("{name}{GONE}"));
-            std::fs::rename(&path, &gone).ok()?;
+            if std::fs::rename(&path, &gone).is_err() {
+                refused.push(path);
+                return None;
+            }
             Some(gone)
         })
         .collect()
@@ -290,9 +300,11 @@ fn deletable(common_dir: &Path, claimed: bool) -> Vec<PathBuf> {
 fn empty(common_dir: &Path, found: Vec<PathBuf>) -> Vec<PathBuf> {
     for path in &found {
         delete_tree(path);
-        // What paths can't name, deeper than the system takes, the standard library deletes
-        // folder by folder.
+        // A folder without write permission keeps what's in it: `rm -rf`'s too, which a
+        // read-only module cache, Go's say, needs. Its owner may write it.
         if std::fs::symlink_metadata(path).is_ok() {
+            #[cfg(unix)]
+            writable(path);
             let _ = std::fs::remove_dir_all(path);
         }
     }
@@ -338,6 +350,38 @@ pub(crate) fn delete_tree(root: &Path) {
         }
     });
     let _ = std::fs::remove_dir(root);
+}
+
+/// Gives the owner of every folder in `root` the right to write it, and to look into it. Each
+/// is changed through the folder opened, once it is known to be the one listed, not a link
+/// put in its place meanwhile.
+#[cfg(unix)]
+fn writable(root: &Path) {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let mut folders = vec![root.to_owned()];
+    while let Some(folder) = folders.pop() {
+        let Ok(listed) = std::fs::symlink_metadata(&folder) else {
+            continue;
+        };
+        let Ok(opened) = File::open(&folder) else {
+            continue;
+        };
+        let Ok(meta) = opened.metadata() else {
+            continue;
+        };
+        if !listed.is_dir() || (meta.dev(), meta.ino()) != (listed.dev(), listed.ino()) {
+            continue;
+        }
+        let mode = meta.mode() | 0o700;
+        let _ = opened.set_permissions(std::fs::Permissions::from_mode(mode));
+        if let Ok(entries) = std::fs::read_dir(&folder) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    folders.push(entry.path());
+                }
+            }
+        }
+    }
 }
 
 /// A file, or a link or junction itself, never what it points to. A read-only file is made
@@ -399,6 +443,50 @@ mod tests {
             assert!(canary.exists(), "round {round}: the link was followed");
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    /// What a folder without write permission holds goes too, as with `rm -rf`.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_folder_is_emptied() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let common = dir.path().join(".git");
+        let module = folder(&common).join("wt.gone/vendor/mod");
+        std::fs::create_dir_all(&module).unwrap();
+        std::fs::write(module.join("go.mod"), "module x").unwrap();
+        std::fs::set_permissions(&module, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(empty(&common, deletable(&common, true)).is_empty());
+        assert!(!folder(&common).exists());
+    }
+
+    /// One git let go of that can't be renamed, in a trash this user may not write, is left
+    /// for next time: the emptier ends.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_that_cant_be_renamed_ends_the_emptier() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let common = dir.path().join(".git");
+        std::fs::create_dir_all(common.join("worktrees")).unwrap();
+        let entry = folder(&common).join("wt-1-2");
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::write(entry.join(".git"), "gitdir: ../.git/worktrees/wt\n").unwrap();
+        let trash = folder(&common);
+        std::fs::set_permissions(&trash, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(trash.join("probe"), "").is_ok() {
+            return; // Root writes anyway: nothing to refuse.
+        }
+        let (send, ended) = std::sync::mpsc::channel();
+        let at = common.clone();
+        std::thread::spawn(move || {
+            empty_now(&at);
+            let _ = send.send(());
+        });
+        let result = ended.recv_timeout(std::time::Duration::from_secs(10));
+        std::fs::set_permissions(&trash, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_ok(), "the emptier ended");
+        assert!(entry.exists());
     }
 
     #[test]
