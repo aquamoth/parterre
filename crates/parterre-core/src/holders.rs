@@ -88,8 +88,13 @@ fn inside_as(path: &str, folder: &str, fold: bool) -> bool {
         if fold {
             s.to_lowercase()
         } else if s.as_bytes().get(1) == Some(&b':') {
-            // A drive's letter is in any case.
+            // A drive's letter is in any case, and so are a share's server and name.
             s[..1].to_ascii_uppercase() + &s[1..]
+        } else if let Some(share) = s.strip_prefix(r"\\") {
+            let mut parts = share.splitn(3, '\\');
+            let (server, name) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            let rest = parts.next().map(|r| format!(r"\{r}")).unwrap_or_default();
+            format!(r"\\{}\{}{rest}", server.to_lowercase(), name.to_lowercase())
         } else {
             s.to_owned()
         }
@@ -914,6 +919,10 @@ mod tests {
         assert!(inside_as(r"\\?\C:\repos\feature\a.js", on_disk, false));
         assert!(!inside_as(r"\\?\C:\repos\FEATURE\a.js", on_disk, false));
         assert!(inside_as(r"c:\repos\feature\a.js", on_disk, false));
+        let share = r"\\?\UNC\Server\Share\feature";
+        assert!(inside_as(r"\\server\SHARE\feature\a.js", share, false));
+        assert!(!inside_as(r"\\server\share\FEATURE\a.js", share, false));
+        assert!(inside_as(r"\\server\share", r"\\SERVER\Share", false));
     }
 
     #[test]

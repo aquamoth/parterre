@@ -454,13 +454,26 @@ fn writable(root: &Path) {
         links: u32,
         index: [u32; 2],
     }
+    #[repr(C)]
+    struct BasicInformation {
+        times: [i64; 4],
+        attributes: u32,
+    }
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetFileInformationByHandle(
             file: *mut std::ffi::c_void,
             information: *mut FileInformation,
         ) -> i32;
+        fn SetFileInformationByHandle(
+            file: *mut std::ffi::c_void,
+            class: u32,
+            information: *const BasicInformation,
+            size: u32,
+        ) -> i32;
     }
+    const FILE_BASIC_INFO: u32 = 0;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
     const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -484,14 +497,27 @@ fn writable(root: &Path) {
             return false;
         }
         let attributes = information.attributes;
-        if attributes & FILE_ATTRIBUTE_READONLY != 0
-            && (folder || information.links == 1)
-            && let Ok(meta) = file.metadata()
-        {
-            let mut permissions = meta.permissions();
-            #[allow(clippy::permissions_set_readonly_false)]
-            permissions.set_readonly(false);
-            let _ = file.set_permissions(permissions);
+        if attributes & FILE_ATTRIBUTE_READONLY != 0 && (folder || information.links == 1) {
+            // Times of 0 are left as they are, and so are attributes of 0: none left is
+            // `FILE_ATTRIBUTE_NORMAL`.
+            let rest = attributes & !FILE_ATTRIBUTE_READONLY;
+            let basic = BasicInformation {
+                times: [0; 4],
+                attributes: if rest == 0 {
+                    FILE_ATTRIBUTE_NORMAL
+                } else {
+                    rest
+                },
+            };
+            // SAFETY: `file` is open for writing attributes; `basic` is the size it says.
+            unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FILE_BASIC_INFO,
+                    &basic,
+                    size_of::<BasicInformation>() as u32,
+                )
+            };
         }
         folder && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
     };
@@ -507,10 +533,10 @@ fn writable(root: &Path) {
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
+            // A link's own flag, as it is deleted itself; not looked into.
             if kind.is_symlink() {
-                continue;
-            }
-            if kind.is_dir() {
+                clear(&entry.path(), false);
+            } else if kind.is_dir() {
                 folders.push(entry.path());
             } else {
                 clear(&entry.path(), false);
@@ -618,7 +644,14 @@ mod tests {
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("sub").join("own"), "own").unwrap();
         std::fs::hard_link(&outside, root.join("linked")).unwrap();
-        read_only(&root.join("sub").join("own"));
+        // Read-only and nothing else, as a share may have it.
+        let own = root.join("sub").join("own");
+        let status = std::process::Command::new("attrib")
+            .args(["-a", "+r"])
+            .arg(&own)
+            .status()
+            .unwrap();
+        assert!(status.success());
         read_only(&root.join("sub"));
         writable(&root);
         let is_read_only = |p: &Path| std::fs::metadata(p).unwrap().permissions().readonly();
