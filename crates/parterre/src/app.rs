@@ -1718,12 +1718,15 @@ impl ParterreApp {
                 }
             }
         }
-        let all: Vec<PathBuf> = scene
+        let mut all: Vec<PathBuf> = scene
             .repo
             .worktrees
             .iter()
             .map(|w| w.path.clone())
             .collect();
+        // Deleted worktrees on their way out, in the repository's git folder: no worktree's
+        // size, and a walk in them would hold up their deletion (#465).
+        all.push(parterre_core::trash::folder(scene.repo.common_dir()));
         // One being deleted isn't walked: Windows renames no folder a walk is in (#465).
         let deleting = self.branches.deleting();
         let paths: Vec<PathBuf> = worktrees

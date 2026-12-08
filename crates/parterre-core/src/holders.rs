@@ -53,6 +53,13 @@ pub fn list(holders: &[Holder]) -> String {
 /// with or without the `\\?\` prefix.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn inside(path: &str, folder: &str) -> bool {
+    inside_as(path, folder, true)
+}
+
+/// [`inside`], ignoring case only when `fold`: paths as a program typed them, not as the disk
+/// has them. Exact for two the system named from the disk, as a folder made case-sensitive
+/// may hold a `feature` and a `FEATURE` (#465).
+fn inside_as(path: &str, folder: &str, fold: bool) -> bool {
     let norm = |s: &str| {
         let s = s.replace('/', "\\");
         let s = s
@@ -60,7 +67,8 @@ fn inside(path: &str, folder: &str) -> bool {
             .map(|r| format!(r"\\{r}"))
             .or_else(|| s.strip_prefix(r"\\?\").map(str::to_owned))
             .unwrap_or(s);
-        s.trim_end_matches('\\').to_lowercase()
+        let s = s.trim_end_matches('\\');
+        if fold { s.to_lowercase() } else { s.to_owned() }
     };
     let (path, folder) = (norm(path), norm(folder));
     path == folder
@@ -82,7 +90,7 @@ mod windows {
     use std::thread::JoinHandle;
     use std::time::Duration;
 
-    use super::{Holder, inside};
+    use super::{Holder, inside, inside_as};
 
     type HANDLE = *mut c_void;
     const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
@@ -630,7 +638,11 @@ mod windows {
                 continue;
             };
             for (i, folder) in folders.iter().enumerate() {
-                if folder.as_ref().is_some_and(|f| inside(&path, &f.canonical)) {
+                // Both named by the system from the disk, in its case.
+                if folder
+                    .as_ref()
+                    .is_some_and(|f| inside_as(&path, &f.canonical, false))
+                {
                     holding[i].insert(id);
                 }
             }
@@ -809,6 +821,10 @@ mod tests {
         ));
         assert!(!inside(r"\\?\C:\Source\CNet6.worktrees", folder));
         assert!(inside(r"\\?\UNC\server\share\wt\a", r"\\server\share\wt"));
+        // As the disk names both: a case-sensitive folder's `FEATURE` is another folder.
+        let on_disk = r"\\?\C:\repos\feature";
+        assert!(inside_as(r"\\?\C:\repos\feature\a.js", on_disk, false));
+        assert!(!inside_as(r"\\?\C:\repos\FEATURE\a.js", on_disk, false));
     }
 
     #[test]

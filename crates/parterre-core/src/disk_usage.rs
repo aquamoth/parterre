@@ -39,11 +39,7 @@ pub fn size_on_disk(dir: &Path, skip: &[PathBuf], cancel: &Cancel) -> io::Result
             };
             if kind.is_dir() {
                 let path = entry.path();
-                // Deleted worktrees on their way out, in the main worktree's `.git`: not its
-                // size, and a walk in them would hold up their deletion (#465).
-                let trash = entry.file_name() == crate::trash::FOLDER
-                    && folder.file_name().is_some_and(|f| f == ".git");
-                if !skip.contains(&path) && !trash {
+                if !skip.contains(&path) {
                     folders.push(path);
                 }
             } else if let Ok(meta) = entry.metadata() {
@@ -110,17 +106,6 @@ mod tests {
         // Not nested, nothing is left out.
         assert_eq!(size(root, &[]).unwrap(), expected + 50_000);
         assert!(size(&root.join("gone"), &[]).is_err());
-    }
-
-    /// Worktrees deleted, still being emptied from the main worktree's `.git`, aren't its size.
-    #[test]
-    fn the_trash_of_deleted_worktrees_is_not_counted() {
-        let dir = tempfile::tempdir().unwrap();
-        write(&dir.path().join("a"), 10);
-        std::fs::create_dir_all(dir.path().join(".git/parterre-trash/wt.gone")).unwrap();
-        write(&dir.path().join(".git/parterre-trash/wt.gone/big"), 50_000);
-        write(&dir.path().join(".git/HEAD"), 5);
-        assert_eq!(size_on_disk(dir.path(), &[], &Cancel::new()).unwrap(), 15);
     }
 
     #[test]

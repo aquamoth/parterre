@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The folder in the common git dir that moved worktrees wait in.
-pub(crate) const FOLDER: &str = "parterre-trash";
+const FOLDER: &str = "parterre-trash";
 
 /// What a folder in it git has let go of is renamed to end with, as it is deleted.
 const GONE: &str = ".gone";
@@ -32,7 +32,7 @@ const THREADS: usize = 16;
 static EMPTIER: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Where `common_dir`'s moved worktrees wait to be deleted.
-pub(crate) fn folder(common_dir: &Path) -> PathBuf {
+pub fn folder(common_dir: &Path) -> PathBuf {
     common_dir.join(FOLDER)
 }
 
@@ -353,33 +353,37 @@ pub(crate) fn delete_tree(root: &Path) {
 }
 
 /// Gives the owner of every folder in `root` the right to write it, and to look into it. Each
-/// is changed through the folder opened, once it is known to be the one listed, not a link
-/// put in its place meanwhile.
+/// is opened through the one it is in, and refused when a link was put in its place meanwhile:
+/// a folder elsewhere is never changed.
 #[cfg(unix)]
 fn writable(root: &Path) {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-    let mut folders = vec![root.to_owned()];
-    while let Some(folder) = folders.pop() {
-        let Ok(listed) = std::fs::symlink_metadata(&folder) else {
-            continue;
-        };
-        let Ok(opened) = File::open(&folder) else {
-            continue;
-        };
-        let Ok(meta) = opened.metadata() else {
-            continue;
-        };
-        if !listed.is_dir() || (meta.dev(), meta.ino()) != (listed.dev(), listed.ino()) {
-            continue;
-        }
-        let mode = meta.mode() | 0o700;
-        let _ = opened.set_permissions(std::fs::Permissions::from_mode(mode));
-        if let Ok(entries) = std::fs::read_dir(&folder) {
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    folders.push(entry.path());
-                }
-            }
+    use rustix::fs::{CWD, Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    if let Ok(folder) = rustix::fs::openat(CWD, root, flags, Mode::empty()) {
+        writable_in(&folder, flags);
+    }
+}
+
+/// [`writable`] for the folder open as `folder`, then each folder in it.
+#[cfg(unix)]
+fn writable_in(folder: &std::os::fd::OwnedFd, flags: rustix::fs::OFlags) {
+    use rustix::fs::{FileType, Mode};
+    if let Ok(stat) = rustix::fs::fstat(folder) {
+        let mode = Mode::from_raw_mode(stat.st_mode as rustix::fs::RawMode) | Mode::RWXU;
+        let _ = rustix::fs::fchmod(folder, mode);
+    }
+    let Ok(entries) = rustix::fs::Dir::read_from(folder) else {
+        return;
+    };
+    let folders: Vec<std::ffi::CString> = entries
+        .flatten()
+        .filter(|e| matches!(e.file_type(), FileType::Directory | FileType::Unknown))
+        .map(|e| e.file_name().to_owned())
+        .filter(|name| name.as_bytes() != b"." && name.as_bytes() != b"..")
+        .collect();
+    for name in folders {
+        if let Ok(inner) = rustix::fs::openat(folder, name.as_c_str(), flags, Mode::empty()) {
+            writable_in(&inner, flags);
         }
     }
 }
@@ -458,6 +462,26 @@ mod tests {
         std::fs::set_permissions(&module, std::fs::Permissions::from_mode(0o555)).unwrap();
         assert!(empty(&common, deletable(&common, true)).is_empty());
         assert!(!folder(&common).exists());
+    }
+
+    /// A link in the folders made writable is left as it is, and what it points to too.
+    #[cfg(unix)]
+    #[test]
+    fn making_folders_writable_follows_no_link() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let root = dir.path().join("wt.gone");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::set_permissions(root.join("sub"), std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        writable(&root);
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&root.join("sub")), 0o700);
+        assert_eq!(mode(&outside), 0o555, "not through the link");
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     /// One git let go of that can't be renamed, in a trash this user may not write, is left
