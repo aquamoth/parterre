@@ -5,13 +5,13 @@ use std::sync::{Arc, mpsc};
 use eframe::egui::{
     self, Color32, FontId, Key, PointerButton, Pos2, Rect, RichText, Sense, Ui, Vec2, vec2,
 };
-use parterre_core::disk_usage;
+use parterre_core::disk_usage::{self, Target};
 use parterre_core::git::CommitDetails;
 use parterre_core::layout::{Direction, LayoutOptions};
 use parterre_core::physics::{DragModel, RestPlace};
 use parterre_core::recent::Recent;
 use parterre_core::revgraph::{GraphOptions, RevEdge};
-use parterre_core::{Oid, Repo};
+use parterre_core::{Oid, Repo, Worktree};
 
 mod about;
 mod auto_reload;
@@ -1036,6 +1036,8 @@ impl ParterreApp {
             Ok(repo) => {
                 self.branches.look_at_once();
                 self.show_reloaded(repo);
+                // Asked for by hand: whatever was measured before is measured again.
+                self.worktree_sizes.measure_again();
                 // A graph that hasn't changed looks the same: say it was reloaded.
                 self.branches.inform(ctx, Some(path), "Reloaded");
             }
@@ -1304,7 +1306,7 @@ impl ParterreApp {
         }
         self.requested_options = None;
         // Files may have come and gone with the refs.
-        self.worktree_sizes.measure_again();
+        self.worktree_sizes.refs_changed();
     }
 
     fn auto_reload(&mut self, ctx: &egui::Context) {
@@ -1705,39 +1707,101 @@ impl ParterreApp {
         ui.add(egui::Label::new(scene.repo.path.display().to_string()).truncate());
     }
 
-    /// The total size on disk of the selected nodes' worktrees, each one's in its tooltip.
-    fn worktree_size_ui(&mut self, ui: &mut Ui) {
-        let Some(scene) = &self.scene else { return };
+    /// The status bar's sizes: the selected nodes' worktrees, the hovered node's, and the whole
+    /// repository's (every worktree and `.git`), and the space free on its disk.
+    fn size_rows(&self) -> Option<SizeRows> {
+        let scene = self.scene.as_ref()?;
+        let repo = &scene.repo;
         let shown = self.settings.graph.show_worktrees;
+        let row = |w: &Worktree| (w.label(), Target::Worktree(w.path.clone()));
         // The newest selection first, as it is measured first.
-        let mut worktrees: Vec<(String, PathBuf)> = Vec::new();
+        let mut selected: Vec<(String, Target)> = Vec::new();
         for &node in self.selection.nodes.iter().rev() {
             for w in node_menu::worktrees_of(scene, node, shown) {
-                if !worktrees.iter().any(|(_, p)| *p == w.path) {
-                    worktrees.push((w.label(), w.path.clone()));
+                if !selected.iter().any(|(_, t)| *t == row(w).1) {
+                    selected.push(row(w));
                 }
             }
         }
-        // Deleted worktrees on their way out are in the git folder left out: a walk in them
-        // would also hold up their deletion (#465).
-        let all = disk_usage::left_out(&scene.repo);
+        // For its tooltip.
+        let hovered: Vec<Target> = self.hovered.map_or_else(Vec::new, |node| {
+            node_menu::worktrees_of(scene, node, true)
+                .into_iter()
+                .map(|w| row(w).1)
+                .collect()
+        });
+        let mut repository: Vec<(String, Target)> = repo
+            .worktrees
+            .iter()
+            .filter(|w| !w.missing)
+            .map(row)
+            .collect();
+        // A repository not loaded from git has no git folder.
+        let common = repo.common_dir();
+        let mut free = None;
+        if !common.as_os_str().is_empty() {
+            repository.push((".git".to_owned(), Target::GitFolder(common.to_owned())));
+            free = Some(Target::FreeSpace(common.to_owned()));
+        }
+        Some(SizeRows {
+            selected,
+            hovered,
+            repository,
+            free,
+        })
+    }
+
+    /// Every frame, whether the status bar is shown or not: node tooltips show sizes too.
+    fn want_sizes(&mut self, ctx: &egui::Context) {
+        let (Some(rows), Some(scene)) = (self.size_rows(), &self.scene) else {
+            return;
+        };
         // One being deleted isn't walked: Windows renames no folder a walk is in (#465).
         let deleting = self.branches.deleting();
-        let paths: Vec<PathBuf> = worktrees
-            .iter()
-            .map(|(_, p)| p.clone())
-            .filter(|p| !deleting.contains(p))
-            .collect();
-        self.worktree_sizes.want(ui.ctx(), &paths, &all);
-        if worktrees.is_empty() {
+        let add = |wanted: &mut Vec<Target>, target: &Target| {
+            let gone = matches!(target, Target::Worktree(p) if deleting.contains(p));
+            if !gone && !wanted.contains(target) {
+                wanted.push(target.clone());
+            }
+        };
+        let mut wanted: Vec<Target> = Vec::new();
+        for target in rows.selected.iter().map(|(_, t)| t).chain(&rows.hovered) {
+            add(&mut wanted, target);
+        }
+        // What the user looks at comes before the walk of anything else.
+        let urgent = wanted.len();
+        // The free space first, a moment's work, so the total never shows without it.
+        let repository = rows.repository.iter().map(|(_, t)| t);
+        for target in rows.free.iter().chain(repository) {
+            add(&mut wanted, target);
+        }
+        let left_out = disk_usage::left_out(&scene.repo);
+        self.worktree_sizes.want(ctx, &wanted, urgent, &left_out);
+    }
+
+    /// What deleting the selected nodes' worktrees would free; with none selected, what the
+    /// repository takes and the space free on its disk. Each one's size is in the tooltip.
+    fn worktree_size_ui(&mut self, ui: &mut Ui) {
+        let Some(SizeRows {
+            selected,
+            repository,
+            free,
+            ..
+        }) = self.size_rows()
+        else {
+            return;
+        };
+        let selection = !selected.is_empty();
+        let rows = if selection { selected } else { repository };
+        if rows.is_empty() {
             return;
         }
         // A size measured before shows until it is measured again; one that failed makes the
         // total `?`.
         let (mut total, mut unknown, mut failed) = (0, false, false);
-        let mut rows = Vec::new();
-        for (label, path) in worktrees {
-            let size = match self.worktree_sizes.get(&path) {
+        let mut sizes = Vec::new();
+        for (label, target) in rows {
+            let size = match self.worktree_sizes.get(&target) {
                 None => {
                     unknown = true;
                     "…".to_owned()
@@ -1751,18 +1815,24 @@ impl ParterreApp {
                     e.clone()
                 }
             };
-            rows.push((label, size));
+            sizes.push((label, size));
         }
+        let free = free
+            .filter(|_| !selection)
+            .and_then(|t| self.worktree_sizes.get(&t)?.as_ref().ok().copied());
         let response = if unknown {
             ui.spinner()
         } else if failed {
             ui.label("?")
+        } else if let Some(free) = free {
+            let total = disk_usage::size_text(total);
+            ui.label(format!("{total} · {} free", disk_usage::size_text(free)))
         } else {
             ui.label(disk_usage::size_text(total))
         };
         response.on_hover_ui(|ui| {
             egui::Grid::new("worktree-sizes").show(ui, |ui| {
-                for (label, size) in &rows {
+                for (label, size) in &sizes {
                     ui.label(label);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(size)
@@ -2117,9 +2187,10 @@ impl ParterreApp {
                 .on_hover_ui_at_pointer(|ui| pull_request_tooltip(ui, pull_request, forge));
         } else if let (Some(node), None) = (self.hovered, self.drag) {
             let details = &mut self.details;
+            let sizes = &self.worktree_sizes;
             response
                 .clone()
-                .on_hover_ui_at_pointer(|ui| node_tooltip(ui, scene, node, details));
+                .on_hover_ui_at_pointer(|ui| node_tooltip(ui, scene, node, details, sizes));
         }
         if let (Some(edge), None) = (self.hovered_edge, self.drag) {
             response
@@ -2268,7 +2339,21 @@ fn pull_request_tooltip(
     ui.label(RichText::new(format!("Click to open it on {forge}")).weak());
 }
 
-fn node_tooltip(ui: &mut Ui, scene: &Scene, node: usize, details: &mut Details) {
+/// What the status bar sizes, each with its label: [`ParterreApp::size_rows`].
+struct SizeRows {
+    selected: Vec<(String, Target)>,
+    hovered: Vec<Target>,
+    repository: Vec<(String, Target)>,
+    free: Option<Target>,
+}
+
+fn node_tooltip(
+    ui: &mut Ui,
+    scene: &Scene,
+    node: usize,
+    details: &mut Details,
+    sizes: &worktree_sizes::WorktreeSizes,
+) {
     let n = &scene.graph.nodes[node];
     let commit = scene.repo.commit(n.commit);
     ui.monospace(commit.oid.to_hex());
@@ -2328,7 +2413,14 @@ fn node_tooltip(ui: &mut Ui, scene: &Scene, node: usize, details: &mut Details) 
             } else {
                 ""
             };
-            format!("Worktree {}{state}", w.path.display())
+            // What deleting it would free.
+            let size = match sizes.get(&Target::Worktree(w.path.clone())) {
+                _ if w.missing => String::new(),
+                Some(Ok(bytes)) => format!(" · {}", disk_usage::size_text(*bytes)),
+                Some(Err(_)) => String::new(),
+                None => " · …".to_owned(),
+            };
+            format!("Worktree {}{state}{size}", w.path.display())
         })
         .collect();
     if !worktrees.is_empty() {
@@ -2993,6 +3085,7 @@ impl eframe::App for ParterreApp {
                     .inner_margin(egui::Margin::symmetric(8, 6)),
             )
             .show(ui, |ui| self.toolbar(ui));
+        self.want_sizes(&ctx);
         if self.settings.show_status_bar {
             egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         }
