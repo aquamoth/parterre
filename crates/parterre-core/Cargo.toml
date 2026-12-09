@@ -25,8 +25,8 @@ serde_json.workspace = true
 winreg = "0.55"
 
 # Making a deleted worktree's read-only folders writable folder by folder, each opened through
-# the one it is in, never through a link put in its place (src/trash.rs, #465). Already in the
-# app's build.
+# the one it is in, never through a link put in its place (src/trash.rs, #465), and the space
+# free on a disk (src/disk_usage.rs, #160). Already in the app's build.
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 
