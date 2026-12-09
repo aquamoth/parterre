@@ -3,9 +3,11 @@ mod common;
 use std::path::Path;
 
 use common::{TestRepo, git_in};
+use parterre_core::disk_usage;
 use parterre_core::git::load_repo;
 use parterre_core::revgraph::{self, GraphOptions};
 use parterre_core::{RefKind, Repo};
+use parterre_util::Cancel;
 
 /// main: A - B, with `topic` (one commit past B) checked out in `wt-topic`, a detached
 /// worktree at A with a commit of its own (`detached-only`), and `gone` (one commit past B)
@@ -274,4 +276,19 @@ fn moving_origin_head_counts_as_changed_refs() {
         "refs/remotes/origin/topic",
     ]);
     assert!(!before.same_refs(&load_repo(r.path()).expect("load")));
+}
+
+/// The main worktree's size is its checkout, not the history in its `.git` (#466), and a
+/// worktree nested in it is left out.
+#[test]
+fn a_main_worktrees_size_leaves_out_its_git_folder_and_nested_worktrees() {
+    let mut r = TestRepo::new();
+    r.write("a.txt", &[b'a'; 1000]);
+    r.write("src/b.rs", &[b'b'; 234]);
+    r.commit_all("A");
+    r.git(&["worktree", "add", "-q", "-b", "topic", "nested"]);
+    r.write("untracked.bin", &[0; 5000]);
+    let repo = r.load();
+    let size = disk_usage::size_on_disk(r.path(), &disk_usage::left_out(&repo), &Cancel::new());
+    assert_eq!(size.unwrap(), 1000 + 234 + 5000);
 }

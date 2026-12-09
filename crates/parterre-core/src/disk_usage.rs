@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use parterre_util::Cancel;
 
+use crate::Repo;
+
 const KB: u64 = 1024;
 const MB: u64 = KB * 1024;
 const GB: u64 = MB * 1024;
@@ -55,6 +57,14 @@ pub fn size_on_disk(dir: &Path, skip: &[PathBuf], cancel: &Cancel) -> io::Result
         }
     }
     Ok(total)
+}
+
+/// What a walk of one of `repo`'s worktrees leaves out (#466): its other worktrees, nested in
+/// one, and its git folder, which holds the history they all share and the deleted worktrees
+/// on their way out (#465).
+pub fn left_out(repo: &Repo) -> Vec<PathBuf> {
+    let worktrees = repo.worktrees.iter().map(|w| w.path.clone());
+    worktrees.chain([repo.common_dir().to_owned()]).collect()
 }
 
 /// `532 bytes`, `12 KB`, `1.4 MB`, `2.0 GB`: at 1024, with one decimal above KB.
